@@ -194,3 +194,28 @@ def test_invalid_decision_evidence_does_not_become_zero_or_hold(change):
     assert result['status'] == 'unavailable'
     assert result['unique_records'] is None and result['completed_actions'] is None
     assert 'private' not in str(result)
+
+
+@pytest.mark.parametrize('day,expected', [(DAY, 390), (dict(DAY, date='2026-11-27', close='13:00'), 210)])
+@pytest.mark.parametrize('missing', [None, 'interior', 'opening', 'all'])
+def test_reference_coverage_uses_calendar_without_repairing_prices(day, expected, missing):
+    opening, _ = interval(day)
+    data = [{'t': iso(opening+timedelta(minutes=i)), 'o': 100, 'h': 100,
+             'l': 100, 'c': 100, 'v': 10} for i in range(expected)]
+    complete = reference(day, data)
+    if missing == 'interior': data.pop(expected//2)
+    elif missing == 'opening': data.pop(0)
+    elif missing == 'all': data.clear()
+    before = deepcopy(data)
+    result = reference(day, data)
+    absent = 0 if missing is None else expected if missing == 'all' else 1
+    assert result['expected_minute_count'] == expected
+    assert result['missing_minute_count'] == absent
+    assert result['minute_count'] == expected-absent
+    if missing in ('opening', 'all'):
+        assert result['status'] == 'missing_boundary_minutes'
+        assert result['return'] is None and result['modeled_cost_usd'] is None
+    else:
+        assert result['return'] == complete['return'] < 0  # Costs remain, even with unchanged prices.
+        assert result['modeled_cost_usd'] == complete['modeled_cost_usd']
+    assert data == before

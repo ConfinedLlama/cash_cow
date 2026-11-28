@@ -144,9 +144,12 @@ def reference(row, bars):
         if not 0 < bar['l'] <= min(bar['o'], bar['c']) <= max(bar['o'], bar['c']) <= bar['h'] or bar['v'] <= 0:
             raise ValueError('Invalid bar range or volume')
         indexed[at] = bar
+    expected_minutes = int((closing - opening).total_seconds() // 60)
+    coverage = {'minute_count': len(indexed), 'expected_minute_count': expected_minutes,
+                'missing_minute_count': expected_minutes - len(indexed)}
     last = closing - timedelta(minutes=1)
     if opening not in indexed or last not in indexed:
-        return {'status': 'missing_boundary_minutes', 'return': None, 'modeled_cost_usd': None}
+        return {'status': 'missing_boundary_minutes', 'return': None, 'modeled_cost_usd': None, **coverage}
     entry, exit_price = Decimal(str(indexed[opening]['o'])), Decimal(str(indexed[last]['c']))
     qty = int((Decimal('1899') / entry).to_integral_value(rounding=ROUND_FLOOR))
     fee = lambda price: max(Decimal('.40'), Decimal('.0035') * qty) + Decimal('.0002') * qty * price
@@ -154,7 +157,7 @@ def reference(row, bars):
     pnl = qty * (exit_price - entry) - cost
     return {'status': 'reference_available', 'return': float(pnl / 2000),
             'modeled_cost_usd': float(cost), 'quantity': qty,
-            'minute_count': len(indexed)}
+            **coverage}
 
 
 def fetch(client, now):
@@ -271,7 +274,7 @@ def main():
     for row in rows:
         row['coverage'] = coverage_by_day[row['session_date']]
         row['ai_decisions'] = session_decisions(decisions, row['session_date'])
-    print(json.dumps({'version': 'scorecard_v1.1', 'as_of': iso(datetime.now(timezone.utc)),
+    print(json.dumps({'version': 'scorecard_v1.2', 'as_of': iso(datetime.now(timezone.utc)),
         'reference_source_sha256': hashlib.sha256(raw).hexdigest(),
         'calendar_source_sha256': hashlib.sha256(calendar_raw).hexdigest(),
         'attendance': coverage,

@@ -83,3 +83,12 @@ remain buy/sell; model decisions remain BUY/HOLD/EXIT. Contract tests pass
 actual decision-audit output through the scorecard for all three model actions.
 Previously observed HOLD counts and benchmark prices are unchanged. No prompt,
 configuration, order side or running decision/execution behavior was altered.
+
+
+November 28 coverage fields (output version v1.2): each observed reference now includes `expected_minute_count` and `missing_minute_count` alongside `minute_count`, including when its opening or closing boundary is absent.
+The expected grid follows the registered calendar: 390 minutes for a normal session and 210 for a 13:00 close.
+Missing interior minutes do not change the frozen endpoint-only return calculation or trigger price filling; they remain visible as coverage limitations.
+A missing minute can reflect the selected IEX feed and trade eligibility, not necessarily a provider outage or missing consolidated-market trading.
+An absent session snapshot still has unavailable coverage rather than a fabricated zero count.
+These fields do not establish quote coverage, intraday drawdown, executable prices or continuous service attendance.
+Old private snapshots remain readable and unchanged, and all prior return/cost calculations are preserved.
