@@ -1,5 +1,6 @@
 """Offline audit of bounded historical SPY trade probes, not gap exemptions."""
 import argparse
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -29,6 +30,7 @@ def summarize_response(body, start, end):
     if not isinstance(rows, list):
         raise ValueError('Invalid trade records')
     previous = None
+    metadata_groups = Counter()
     for row in rows:
         at = pd.Timestamp(row['t'])
         if (pd.isna(at) or at.tz is None or not start <= at < end
@@ -38,10 +40,30 @@ def summarize_response(body, start, end):
             value = row[field]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError('Invalid trade price or size')
+        conditions = row.get('c')
+        if conditions is not None:
+            if (not isinstance(conditions, list) or not conditions
+                    or any(not isinstance(code, str) or len(code) != 1
+                           or not 32 <= ord(code) <= 126 for code in conditions)):
+                raise ValueError('Invalid trade condition metadata')
+            conditions = tuple(sorted(set(conditions)))
+        tape = row.get('z')
+        if tape is not None and (not isinstance(tape, str) or tape not in {'A', 'B', 'C', 'O'}):
+            raise ValueError('Invalid trade tape metadata')
+        metadata_groups[(tape, conditions)] += 1
         previous = at
     return {'returned_records': len(rows), 'pagination_complete': token is None,
             'status': 'partial_response' if token is not None else
-                      'records_returned' if rows else 'no_records_returned'}
+                      'records_returned' if rows else 'no_records_returned',
+            'metadata_groups': [
+                {'tape': tape, 'conditions': list(conditions) if conditions is not None else None,
+                 'returned_records': count}
+                for (tape, conditions), count in sorted(
+                    metadata_groups.items(), key=lambda item: (item[0][0] or '', item[0][1] or ()))],
+            'records_missing_conditions': sum(count for (_, conditions), count in metadata_groups.items()
+                                              if conditions is None),
+            'records_missing_tape': sum(count for (tape, _), count in metadata_groups.items()
+                                        if tape is None)}
 
 
 def audit_snapshot(manifest_path, now=None):
@@ -74,10 +96,12 @@ def audit_snapshot(manifest_path, now=None):
                         'response_sha256': probe['response_sha256'], **summary})
     if not results:
         raise ValueError('No probe evidence')
-    return {'manifest_sha256': sha256(manifest_path), 'probes': results,
+    return {'audit_version': '1.1', 'manifest_sha256': sha256(manifest_path), 'probes': results,
             'limits': 'Returned records from one provider only. Empty responses do not prove a halt '
                       'or absence of trading. Partial responses are lower bounds. No OHLC reconstruction, '
-                      'bar eligibility classification, source repair or permission to run a strategy.'}
+                      'bar eligibility classification, source repair or permission to run a strategy. '
+                      'Metadata groups count returned records, not distinct trades or eligible closing prices; '
+                      'missing metadata stays unknown. Condition labels are vendor data, not instructions.'}
 
 
 def main():

@@ -18,7 +18,9 @@ def test_empty_success_is_not_proof_of_no_trading_and_partial_is_not_complete():
     body = response()
     body['next_page_token'] = 'another-page'
     assert summarize_response(body, START, END) == {
-        'returned_records': 1, 'pagination_complete': False, 'status': 'partial_response'}
+        'returned_records': 1, 'pagination_complete': False, 'status': 'partial_response',
+        'metadata_groups': [{'tape': None, 'conditions': None, 'returned_records': 1}],
+        'records_missing_conditions': 1, 'records_missing_tape': 1}
     del body['next_page_token']
     with pytest.raises(KeyError):
         summarize_response(body, START, END)
@@ -64,7 +66,7 @@ def test_snapshot_rejects_corruption_missing_provenance_and_duplicate_files(tmp_
         audit_snapshot(meta)
 
 
-@pytest.mark.parametrize('failure', ['future', 'private_timestamp', 'malformed_body', 'missing_file'])
+@pytest.mark.parametrize('failure', ['future', 'private_timestamp', 'malformed_body', 'missing_file', 'private_condition'])
 def test_cli_rejects_invalid_evidence_without_echoing_private_payload(tmp_path, failure):
     import subprocess
     import sys
@@ -72,6 +74,8 @@ def test_cli_rejects_invalid_evidence_without_echoing_private_payload(tmp_path, 
     marker = 'PRIVATE_SYNTHETIC_TIMESTAMP_MARKER'
     path = tmp_path/'response.json'
     body = response() if failure != 'malformed_body' else {'trades': {'SPY': [None]}, 'next_page_token': None}
+    if failure == 'private_condition':
+        body['trades']['SPY'][0]['c'] = [marker]
     path.write_text(json.dumps(body))
     probe = {'start': START, 'end_exclusive': END, 'response_file': path.name,
              'response_sha256': sha256(path), 'http_status': 200,
@@ -91,3 +95,46 @@ def test_cli_rejects_invalid_evidence_without_echoing_private_payload(tmp_path, 
     assert result.stderr == ''
     assert marker not in result.stdout and str(tmp_path) not in result.stdout
     assert meta.read_bytes() == before
+
+
+def test_condition_groups_preserve_joint_tape_context_and_unknowns():
+    import copy
+
+    body = response()
+    template = body['trades']['SPY'][0]
+    body['trades']['SPY'] = [
+        dict(template, c=[' ', 'F', 'I'], z='A'),
+        dict(template, c=['I', 'F', ' '], z='A'),
+        dict(template, c=[' ', 'F'], z='A'),
+        dict(template, c=[' ', 'F'], z='B'),
+        dict(template, c=[' '], z='A'),
+        dict(template),
+    ]
+    before = copy.deepcopy(body)
+    result = summarize_response(body, START, END)
+    assert result['returned_records'] == 6
+    assert result['metadata_groups'] == [
+        {'tape': None, 'conditions': None, 'returned_records': 1},
+        {'tape': 'A', 'conditions': [' '], 'returned_records': 1},
+        {'tape': 'A', 'conditions': [' ', 'F'], 'returned_records': 1},
+        {'tape': 'A', 'conditions': [' ', 'F', 'I'], 'returned_records': 2},
+        {'tape': 'B', 'conditions': [' ', 'F'], 'returned_records': 1},
+    ]
+    assert result['records_missing_conditions'] == result['records_missing_tape'] == 1
+    assert body == before
+
+
+@pytest.mark.parametrize('field,value', [
+    ('c', []), ('c', 'I'), ('c', [None]), ('c', ['PRIVATE_PAYLOAD']),
+    ('c', ['\n']), ('c', ['é']), ('z', 'PRIVATE_TAPE'), ('z', []),
+])
+def test_rejects_malformed_condition_or_tape_metadata(field, value):
+    body = response(); body['trades']['SPY'][0][field] = value
+    with pytest.raises(ValueError, match='metadata'):
+        summarize_response(body, START, END)
+
+
+def test_empty_response_has_no_invented_metadata():
+    result = summarize_response({'trades': {}, 'next_page_token': None}, START, END)
+    assert result['metadata_groups'] == []
+    assert result['records_missing_conditions'] == result['records_missing_tape'] == 0
