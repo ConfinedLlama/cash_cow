@@ -4,6 +4,7 @@ from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import fcntl
 import json
+import io
 import os
 from pathlib import Path
 import signal
@@ -116,6 +117,36 @@ def refresh_report(directory, config):
         return False
 
 
+def write_console_line(stream, line):
+    """Avoid buffered shutdown retries after a service descriptor write fails."""
+    try:
+        descriptor = stream.fileno()
+    except (AttributeError, io.UnsupportedOperation):
+        print(line, end="", file=stream, flush=True)
+    else:
+        remaining = line.encode("utf-8")
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("Console write made no progress")
+            remaining = remaining[written:]
+
+
+def emit_console_event(event):
+    """Console I/O cannot abort risk checks or cleanup after a journaled event."""
+    line = json.dumps(event) + "\n"
+    try:
+        write_console_line(sys.stdout, line)
+        return True
+    except (OSError, ValueError):
+        try:
+            write_console_line(sys.stderr, json.dumps({
+                'component': 'paper_console', 'status': 'write_failed'}) + "\n")
+        except (OSError, ValueError):
+            pass  # Journal evidence remains authoritative when both sinks fail.
+        return False
+
+
 def run_loop(runner, directory, config, *, once=False, news_stop=None, provider=None):
     while True:
         try:
@@ -124,7 +155,7 @@ def run_loop(runner, directory, config, *, once=False, news_stop=None, provider=
             # Trading failures retain the existing needs-attention path.
             reason = str(error) if isinstance(error, (APIError, TransportError, ValueError)) else "Unexpected API schema; inspect adapter"
             event = runner.event("needs_attention", reason=reason, error_type=type(error).__name__)
-        print(json.dumps(event), flush=True)
+        emit_console_event(event)
         refresh_report(directory, config)
         if once or event["kind"] == "stopped":
             if news_stop:

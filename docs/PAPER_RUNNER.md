@@ -283,3 +283,23 @@ It emits the matching record's UTC start time and source hash to help identify a
 The timestamp is self-reported metadata, not proof of continuous uptime, OS process birth time, absence of PID reuse or a cause of restart.
 A restart can race these sequential reads; repeat the inspection before diagnosing a mismatch, and never rewrite ownership records to make a check pass.
 This changes only maintenance diagnostics, with no runner, strategy, prompt, risk or deployment change.
+
+
+## December 1: console failures cannot prevent STOP cleanup
+
+The service journal recorded STOP while the console event write raised `OSError: Resource deadlock avoided`.
+The resulting exit status 1 triggered the installed LaunchAgent's unsuccessful-exit retry policy.
+This was reproduced in isolated subprocesses before changing the active checkout.
+
+The event console emitter now handles descriptor failures separately from the authoritative journal and completes partial descriptor writes.
+It uses direct descriptor writes to avoid retaining failed buffered output for interpreter shutdown.
+When standard output fails, it attempts a fixed diagnostic on standard error without exposing exception text; failure of both console sinks does not abort cleanup.
+Serialization and authoritative journal failures are not suppressed.
+This is an execution-lifecycle correctness fix, with no strategy, prompt, configuration, model or risk-rule change.
+
+The isolated full suite passed 528 tests, including subprocess checks for both failed sinks, durable journal events and successful process exit.
+The active checkout received the validated source atomically at 2026-12-01 08:24:41 UTC, and its full suite passed 528 tests.
+No manual restart or STOP removal was performed.
+At 08:25:10 UTC the existing LaunchAgent retry policy had produced a clean exit status 0 and the service was not running.
+This observation establishes clean stop behavior, not a successful trading session or readiness to resume.
+Preserve STOP ownership and require a separately controlled readiness check before any authorized resumption.
