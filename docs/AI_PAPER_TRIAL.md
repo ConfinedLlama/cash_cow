@@ -70,3 +70,14 @@ is not proof of successful data coverage, broker reconciliation or profitability
 It computes no returns. Exit 2 means review, never authorization to reset state.
 
 Official references: [Codex subscription authentication](https://learn.chatgpt.com/docs/auth), [Non-interactive mode and structured output](https://learn.chatgpt.com/docs/non-interactive-mode), [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [GPT-6.1 Sol capabilities and pricing](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
+
+
+## Original window closed December 3, Singapore time
+
+The twenty scheduled November 4 to December 2 sessions have elapsed.
+The [dated closeout](../reports/research/2026-12-03-paper-ai-v1-closeout.md) retains fifteen incomplete sessions, five missing sessions and zero trades.
+It does not establish strategy profitability or funded readiness.
+Use its retained final reference and sanitized per-session artifact for v1 reporting; do not replace failed dates or silently extend the evaluation window.
+The service remains stopped under the existing STOP marker.
+The separate December 31 runtime end date and daily maintenance schedule do not change the original evaluation denominator.
+A new candidate requires its own prospective protocol and separately controlled activation.

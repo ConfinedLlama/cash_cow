@@ -1,0 +1,655 @@
+{
+  "schema": "paper_trial_closeout_v1",
+  "recorded_at": "2026-12-03T08:34:02.194111+00:00",
+  "trial": "paper_ai_v1",
+  "mode": "paper",
+  "window": {
+    "start": "2026-11-04",
+    "end": "2026-12-02",
+    "scheduled_sessions": 20,
+    "elapsed_sessions": 20
+  },
+  "conclusion": "Operational evaluation incomplete; profitability and funded readiness not established.",
+  "coverage": {
+    "incomplete": 15,
+    "missing": 5
+  },
+  "executions": {
+    "durable_intents": 0,
+    "broker_responses": 0,
+    "orders_with_fills": 0,
+    "filled_buy_orders": 0,
+    "filled_sell_orders": 0,
+    "filled_buy_quantity": 0.0,
+    "filled_sell_quantity": 0.0,
+    "filled_notional_usd": 0.0,
+    "modeled_fill_cost_usd": 0.0,
+    "orders_with_usable_reference_quote": 0,
+    "orders_without_usable_reference_quote": 0,
+    "gross_turnover_fraction_of_initial_capital": 0.0,
+    "signed_quote_shortfall_bps": null
+  },
+  "decisions": {
+    "unique_completed": 44,
+    "actions": {
+      "HOLD": 44
+    },
+    "proposal_events": 263,
+    "repeated_events": 219
+  },
+  "partial_accounting": {
+    "sessions": 15,
+    "first_session": "2026-11-04",
+    "last_session": "2026-11-30",
+    "observed_return": 0.0,
+    "observed_net_pnl": 0.0,
+    "session_close_drawdown": 0.0,
+    "fees_already_in_nav": 0.0,
+    "cost_basis": "Model: max(USD0.40,0.0035/share) plus 2bp per filled order; not broker fees"
+  },
+  "complete_month_metrics": {
+    "compounded_monthly_return": null,
+    "profitable_months": null,
+    "target_hit_months": null,
+    "worst_month": null,
+    "reason": "No verified complete month; missing/incomplete sessions retained."
+  },
+  "provenance": {
+    "reference_snapshot": "data/research/scorecard-20261203T0801.json",
+    "reference_sha256": "9e212f0bd3b147e492456b897d1526cca37465c54b42998292affbc58573d6d2",
+    "calendar_sha256": "e988900e196fc33cf4d3f3af89eb69bb97954bdd61ec42110383ae9db9afcb7e",
+    "state_sha256": "1b0f1c922af1cf265ac37de76998d20f3051add4274f4373f10a11ccd70a2506",
+    "accounting_sha256": "6a4c1e7e66ec0e693851600cf3510ec811042a5c624fdf7342b37b44f1ea84cc",
+    "decision_manifest_sha256": "ae8ecc5b8aa1c1e0adaaa5815651875b9a189b5567ec3e992cf90baf3fe45c52",
+    "configuration_sha256": "74057ffa7fa9c17017a8d6a5b9b23a3f187a304e8a00bcd68682e186bb059cc7"
+  },
+  "sessions": [
+    {
+      "session_date": "2026-11-04",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.003014052,
+        "modeled_cost_usd": 1.411896,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-05",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.032809794,
+        "modeled_cost_usd": 1.399588,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 16,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 16
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 16,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-06",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.00014405,
+        "modeled_cost_usd": 1.3881,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 13,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 13
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 13,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-09",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.010086069,
+        "modeled_cost_usd": 1.397862,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-10",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.000920352,
+        "modeled_cost_usd": 1.399296,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-11",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.002376696,
+        "modeled_cost_usd": 1.406608,
+        "quantity": 2,
+        "minute_count": 389,
+        "expected_minute_count": 390,
+        "missing_minute_count": 1
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-12",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.002527782,
+        "modeled_cost_usd": 1.404436,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 6,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 6
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 6,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-13",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.006422852,
+        "modeled_cost_usd": 1.405704,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-16",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.010337944,
+        "modeled_cost_usd": 1.395888,
+        "quantity": 2,
+        "minute_count": 389,
+        "expected_minute_count": 390,
+        "missing_minute_count": 1
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-17",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.006794184,
+        "modeled_cost_usd": 1.388368,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-18",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.003777749,
+        "modeled_cost_usd": 1.385498,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 8,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 8
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 8,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-19",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.022390676,
+        "modeled_cost_usd": 1.381352,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-20",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.023560848,
+        "modeled_cost_usd": 1.361696,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-23",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.002424371,
+        "modeled_cost_usd": 1.378742,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 1,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 1
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 1,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-24",
+      "paper_accounting_return": null,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.002923158,
+        "modeled_cost_usd": 1.373684,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "missing",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-25",
+      "paper_accounting_return": null,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.012896022,
+        "modeled_cost_usd": 1.367956,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "missing",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-27",
+      "paper_accounting_return": null,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.002289052,
+        "modeled_cost_usd": 1.381896,
+        "quantity": 2,
+        "minute_count": 210,
+        "expected_minute_count": 210,
+        "missing_minute_count": 0
+      },
+      "coverage": "missing",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-11-30",
+      "paper_accounting_return": 0.0,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": -0.000312776,
+        "modeled_cost_usd": 1.385552,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "incomplete",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-12-01",
+      "paper_accounting_return": null,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.002915058,
+        "modeled_cost_usd": 1.389884,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "missing",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    },
+    {
+      "session_date": "2026-12-02",
+      "paper_accounting_return": null,
+      "cash_reference_return": 0.0,
+      "spy_reference": {
+        "status": "reference_available",
+        "return": 0.000199641,
+        "modeled_cost_usd": 1.390718,
+        "quantity": 2,
+        "minute_count": 390,
+        "expected_minute_count": 390,
+        "missing_minute_count": 0
+      },
+      "coverage": "missing",
+      "ai_decisions": {
+        "status": "integrity_checked",
+        "unique_records": 0,
+        "record_statuses": {
+          "pending": 0,
+          "failed": 0,
+          "completed": 0
+        },
+        "completed_actions": {
+          "BUY": 0,
+          "HOLD": 0,
+          "EXIT": 0
+        }
+      }
+    }
+  ],
+  "limitations": [
+    "Reference resets USD 2000 independently each day; do not compound it.",
+    "Reference uses IEX raw bar endpoints, not executable quotes or paper fills.",
+    "Cost model: max(USD 0.40, USD 0.0035/share) plus 2 bp per side; subscription/research costs excluded.",
+    "Missing paper accounting returns remain null, not zero.",
+    "Twenty elapsed calendar sessions do not imply twenty complete observations."
+  ]
+}
