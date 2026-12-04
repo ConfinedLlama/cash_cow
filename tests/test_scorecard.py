@@ -114,6 +114,42 @@ def test_day_missing_from_both_sources_remains_visible():
     assert all(r['paper_accounting_return'] is None and r['spy_reference']['return'] is None for r in rows)
 
 
+@pytest.mark.parametrize('as_of', ['2026-12-04T08:00:00+00:00',
+                                  '2026-12-31T08:00:00+00:00',
+                                  '2027-01-04T08:00:00+00:00'])
+def test_closed_trial_retains_fixed_denominator_losses_and_missing_returns(as_of):
+    # Synthetic accounting and reference data, independent of private telemetry.
+    snap, cal = snapshot(), calendar()
+    accounting = [{'session_date': DAY['date'], 'opening_nav': 2000, 'closing_nav': 1980}]
+    original = deepcopy((snap, cal, accounting))
+    closed = evaluate(snap, accounting, datetime(2026, 12, 3, 8, tzinfo=timezone.utc), cal)
+    later = evaluate(snap, accounting, datetime.fromisoformat(as_of), cal)
+    assert later == closed
+    assert len(later) == 20
+    assert later[-1]['session_date'] == '2026-12-02'
+    assert later[0]['paper_accounting_return'] == pytest.approx(-.01)
+    assert all(row['paper_accounting_return'] is None for row in later[1:])
+    assert all(row['spy_reference']['return'] is None for row in later[1:])
+    assert (snap, cal, accounting) == original
+
+
+@pytest.mark.parametrize('source', ['accounting', 'reference'])
+def test_later_observations_cannot_extend_closed_trial(source):
+    snap, accounting = snapshot(), []
+    later_day = dict(DAY, date='2026-12-03')
+    if source == 'accounting':
+        accounting.append({'session_date': later_day['date'], 'opening_nav': 2000,
+                           'closing_nav': 2020})
+        reason = 'out-of-window'
+    else:
+        snap['requested_at'] = '2026-12-04T00:00:00Z'
+        snap['sessions'] = [{'calendar': later_day, 'bars': [],
+                             'received_at': '2026-12-04T00:01:00Z'}]
+        reason = 'Outside registered paper reference window'
+    with pytest.raises(ValueError, match=reason):
+        evaluate(snap, accounting, datetime(2026, 12, 4, 8, tzinfo=timezone.utc), calendar())
+
+
 def test_interval_disagreement_and_nonelapsed_accounting_rejected():
     cal = calendar(); cal['sessions'][0]['close'] = '13:00'
     now = datetime(2026, 11, 5, 12, tzinfo=timezone.utc)
