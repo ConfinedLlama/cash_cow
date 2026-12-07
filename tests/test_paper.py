@@ -229,6 +229,24 @@ def test_data_and_calendar_prevent_entries(setup, fault):
     assert not api.submissions
 
 
+@pytest.mark.parametrize("hour,minute", [(0, 0), (4, 0), (9, 29), (16, 0), (21, 0), (23, 59)])
+def test_open_clock_outside_regular_calendar_does_not_start_session(setup, hour, minute):
+    # Synthetic broader clock semantics, not an assertion about Alpaca's API.
+    api, runner = setup
+    api.now = datetime(2026, 12, 7, hour, minute, tzinfo=NY)
+    api.clock = Mock(return_value={"timestamp": iso(api.now), "is_open": True})
+    api.bars, api.quote = Mock(), Mock()
+    result = runner.tick()
+    assert result["kind"] == "needs_attention"
+    assert result["reason"] == "Clock/calendar disagree on regular session"
+    assert not api.submissions and not api.cancellations
+    assert not runner.state["orders"] and not runner.state["sessions"]
+    api.bars.assert_not_called()
+    api.quote.assert_not_called()
+    saved = json.loads(runner.path.read_text())
+    assert saved["last_event"] == result
+
+
 def test_loss_breaker_flattens_then_blocks_reentry(setup):
     api, runner = setup
     payload = enter_and_fill(api, runner)
