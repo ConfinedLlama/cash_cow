@@ -1,0 +1,133 @@
+"""CLI-level synthetic snapshot races; no private telemetry or broker access."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from test_scorecard import calendar, snapshot
+
+
+def write_fixture(root):
+    directory = root / 'data/telemetry/paper_ai_v1'
+    (directory / 'news').mkdir(parents=True)
+    (directory / 'ai_decisions').mkdir()
+    (root / 'configs').mkdir()
+    values = {
+        root / 'calendar.json': calendar(),
+        root / 'reference.json': snapshot(),
+        root / 'configs/paper_ai_v1.json': {
+            'version': 'paper_ai_v1', 'capital': 2000, 'max_quote_age_seconds': 60,
+            'ai': {'proposal_ttl_seconds': 120}},
+        directory / 'state.json': {
+            'orders': {}, 'last_event': {'at': '2026-11-04T21:00:00Z', 'kind': 'stopped'},
+            'sessions': {'2026-11-04': {
+                'open': '2026-11-04T14:30:00Z', 'close': '2026-11-04T21:00:00Z',
+                'closed': True, 'partial_attendance': True, 'blocked': None,
+                'opening_stress_nav': 2000, 'closing_stress_nav': 1980, 'modeled_costs': 0}}},
+        directory / 'sessions.json': {
+            'mode': 'paper', 'strategy_id': 'paper_ai_v1_cost_stress',
+            'sessions': [{'session_date': '2026-11-04', 'opening_nav': 2000,
+                          'closing_nav': 1980, 'fees': 0, 'external_flow': 0}]},
+        directory / 'news/status.json': {'last_success': '2026-11-04T21:00:00Z'},
+        directory / 'ai_subscription_usage.json': {},
+    }
+    for path, value in values.items():
+        path.write_text(json.dumps(value))
+    (directory / 'events.jsonl').write_text(json.dumps({
+        'at': '2026-11-04T21:00:00Z', 'kind': 'stopped'}) + '\n')
+    (directory / 'STOP').touch()
+
+
+# Run the real CLI parser, loaders, audits and JSON renderer in a child process.
+# Only the root, clock, network prohibition and deterministic write race differ.
+CLI = r'''
+import json, socket, sys
+from datetime import datetime, timezone
+from pathlib import Path
+from cash_cow.paper import scorecard as s
+
+root, race = Path(sys.argv[1]), sys.argv[2]
+s.ROOT = root
+now = datetime(2026, 12, 3, 8, tzinfo=timezone.utc)
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+s.datetime = Clock
+def no_network(*args, **kwargs):
+    raise AssertionError('Offline scorecard attempted network access')
+socket.socket = no_network
+directory = root / 'data/telemetry/paper_ai_v1'
+def mutate(kind):
+    if kind == 'state':
+        path = directory / 'state.json'
+        value = json.loads(path.read_text())
+        value['sessions']['2026-11-04']['blocked'] = 'synthetic_concurrent_write'
+        path.write_text(json.dumps(value))
+    elif kind == 'export':
+        path = directory / 'sessions.json'
+        path.write_text(path.read_text() + '\n')
+    elif kind == 'events':
+        with (directory / 'events.jsonl').open('a') as stream:
+            stream.write(json.dumps({'at': '2026-11-04T21:00:01Z', 'kind': 'stopped'}) + '\n')
+
+original_load = s.load_performance
+def load(*args, **kwargs):
+    value = original_load(*args, **kwargs)
+    if race == 'state_after_accounting': mutate('state')
+    return value
+s.load_performance = load
+original_health = s.health.audit
+def health(*args, **kwargs):
+    value = original_health(*args, **kwargs, now=now)
+    if race == 'state_after_health': mutate('state')
+    if race == 'events_after_health': mutate('events')
+    return value
+s.health.audit = health
+original_attendance = s.attendance.audit
+def attendance(*args, **kwargs):
+    value = original_attendance(*args, **kwargs, now=now)
+    if race.endswith('_after_attendance'): mutate(race.split('_')[0])
+    return value
+s.attendance.audit = attendance
+original_decisions = s.decision_audit.audit
+s.decision_audit.audit = lambda *args, **kwargs: original_decisions(*args, **kwargs, now=now)
+sys.argv = ['scorecard', '--snapshot', str(root/'reference.json'), '--calendar', str(root/'calendar.json')]
+s.main()
+'''
+
+
+def run_cli(root, race):
+    return subprocess.run([sys.executable, '-c', CLI, str(root), race],
+                          cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                          text=True, timeout=15)
+
+
+@pytest.mark.parametrize('race', [
+    'state_after_accounting', 'state_after_health', 'events_after_health',
+    'state_after_attendance', 'export_after_attendance', 'events_after_attendance',
+])
+def test_cli_refuses_changed_evidence_without_emitting_scorecard(tmp_path, race):
+    write_fixture(tmp_path)
+    result = run_cli(tmp_path, race)
+    assert result.returncode != 0
+    assert result.stdout == ''
+    assert 'Scorecard evidence changed or is unverifiable' in result.stderr
+    assert 'synthetic_concurrent_write' not in result.stderr
+
+
+def test_cli_preserves_stable_losses_missing_dates_and_source_hashes(tmp_path):
+    write_fixture(tmp_path)
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path, 'none')
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert len(report['sessions']) == 20
+    assert report['sessions'][0]['paper_accounting_return'] == pytest.approx(-.01)
+    assert all(row['paper_accounting_return'] is None for row in report['sessions'][1:])
+    assert report['executions']['orders_with_fills'] == 0
+    assert report['execution_state_sha256'] == report['attendance']['state_sha256']
+    assert report['execution_state_sha256'] == report['paper_performance']['coverage']['state_sha256']
+    assert before == {p: p.read_bytes() for p in before}

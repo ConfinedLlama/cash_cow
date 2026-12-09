@@ -232,6 +232,33 @@ def evaluate(snapshot, session_rows, now, calendar):
     return result
 
 
+def verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported):
+    """Refuse observed snapshot changes; no locks, repairs or atomicity claim."""
+    state_hash = hashlib.sha256(state_raw).hexdigest()
+    export_hash = hashlib.sha256(exported).hexdigest()
+    try:
+        state_hashes = (
+            performance['coverage']['state_sha256'],
+            operating['source_sha256']['state.json'],
+            coverage['state_sha256'],
+            coverage['health_source_sha256']['state.json'],
+        )
+        event_hash = operating['source_sha256']['events.jsonl']
+        if (any(value != state_hash for value in state_hashes)
+                or performance['sha256'] != export_hash
+                or event_hash != coverage['health_source_sha256']['events.jsonl']
+                or any(issue != 'elapsed_sessions_require_review' for issue in coverage['issues'])):
+            raise ValueError()
+        # Catch writes after the individual audits, including an export change
+        # after its initial consistency check. Missing files also fail closed.
+        for name, expected in (('state.json', state_hash), ('sessions.json', export_hash),
+                               ('events.jsonl', event_hash)):
+            if hashlib.sha256((directory/name).read_bytes()).hexdigest() != expected:
+                raise ValueError()
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ValueError('Scorecard evidence changed or is unverifiable; retry or reconcile') from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
@@ -274,7 +301,8 @@ def main():
     for row in rows:
         row['coverage'] = coverage_by_day[row['session_date']]
         row['ai_decisions'] = session_decisions(decisions, row['session_date'])
-    print(json.dumps({'version': 'scorecard_v1.2', 'as_of': iso(datetime.now(timezone.utc)),
+    verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported)
+    print(json.dumps({'version': 'scorecard_v1.3', 'as_of': iso(datetime.now(timezone.utc)),
         'reference_source_sha256': hashlib.sha256(raw).hexdigest(),
         'calendar_source_sha256': hashlib.sha256(calendar_raw).hexdigest(),
         'attendance': coverage,
@@ -286,7 +314,8 @@ def main():
         'sessions': rows,
         'limits': 'SPY rows are hypothetical independent USD 2,000 days, not broker fills or a compounded portfolio. '
                   'Incomplete strategy coverage is retained; no monthly performance or trading edge is certified. '
-                  'Files are separate snapshots; broker reconciliation remains separate. '
+                  'State/accounting/event hash consistency was checked; reads are not an atomic transaction. '
+                  'Decision archive integrity and broker reconciliation remain separate. '
                   'Raw retrospective bars are not model inputs.'}, indent=2, allow_nan=False))
 
 

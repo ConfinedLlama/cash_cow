@@ -92,3 +92,21 @@ A missing minute can reflect the selected IEX feed and trade eligibility, not ne
 An absent session snapshot still has unavailable coverage rather than a fabricated zero count.
 These fields do not establish quote coverage, intraday drawdown, executable prices or continuous service attendance.
 Old private snapshots remain readable and unchanged, and all prior return/cost calculations are preserved.
+
+## December 9: refuse inconsistent reporting snapshots (v1.3)
+
+The CLI previously could publish accounting from one state snapshot together with executions, health or attendance from a later state.
+A synthetic child-process CLI reproduction changed a session flag after accounting was read and still received a successful JSON report with differing state hashes.
+The report now requires matching state hashes across accounting coverage, execution counts, health and attendance, and matching event hashes between the health and attendance audits.
+It also rechecks state, accounting-export and event file hashes immediately before rendering.
+An observed change, missing provenance or unverifiable attendance evidence raises a sanitized retry/reconcile error before any scorecard JSON is printed.
+
+Expected incomplete/missing-session findings remain reportable; their losses and unavailable returns are preserved.
+The fixed calendar, reference prices, cost assumptions and all stable-input per-session results are unchanged.
+The regression suite runs the real CLI parser, file loaders, audits and renderer against synthetic files, with network access prohibited and deterministic writes injected between reads.
+It covers changes after accounting, health and attendance, plus an unchanged loss-bearing snapshot with missing dates.
+
+This is a best-effort consistency check, not a transaction or file lock.
+A write after the last check, or a change reverted between reads, may escape detection.
+The decision archive remains separately integrity-audited; this check does not establish atomicity across all decision/news/configuration files or certify broker state.
+No runtime strategy source, model prompt, configuration, STOP marker or private telemetry is modified by the report.
