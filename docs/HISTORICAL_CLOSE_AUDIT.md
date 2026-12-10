@@ -23,3 +23,15 @@ The [SEC's closing-price explanation](https://www.investor.gov/introduction-inve
 These definitions motivate the diagnostic but do not establish the cause of any particular historical discrepancy.
 A documented independent source and versioned evaluation decision are still required before changing the frozen validator's price basis.
 The module is not imported by the paper runner or historical strategy pipeline and grants no backtest approval.
+
+
+## Input provenance guard
+
+The shared `cash_cow.intraday.input_audit` verifies both Alpaca downloads against their sidecar manifests and the comparison SPY file against `data/manifest.json` before computing diagnostics.
+It parses the exact verified bytes, records separate source and manifest hashes, and rechecks those files after analysis.
+Missing or malformed manifests, mismatched hashes and observed changes produce a review failure without price-discrepancy results.
+The input CLI emits a fixed sanitized issue instead of exposing parser or filesystem details.
+Do not regenerate a manifest to make an unexpected file edit pass; preserve the original evidence and investigate a revision separately.
+These local checks bind the report to recorded evidence but do not authenticate the vendor, establish official-close provenance or make all filesystem reads atomic.
+Changes after the final check or changes reverted between reads may remain undetected.
+The frozen validation thresholds and historical holdout are unchanged.

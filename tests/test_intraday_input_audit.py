@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pandas as pd
 import pytest
@@ -72,7 +75,7 @@ def test_missing_intervals_preserve_separate_runs_and_calendar_boundaries():
     assert sum(x['minutes'] for x in intervals) == result['missing_regular_minutes']
 
 
-def test_cache_audit_reads_only_verified_inputs_and_never_repairs(tmp_path):
+def write_cache(tmp_path):
     minutes, daily, reference = inputs()
     raw = tmp_path/'data/raw/intraday'
     raw.mkdir(parents=True)
@@ -85,11 +88,99 @@ def test_cache_audit_reads_only_verified_inputs_and_never_repairs(tmp_path):
         path.with_suffix('.manifest.json').write_text(json.dumps({'sha256': sha256(path)}))
         paths.append(path)
     reference.rename('Close').to_csv(tmp_path/'data/raw/SPY.csv')
+    (tmp_path/'data/manifest.json').write_text(json.dumps({
+        'files': {'SPY': {'sha256': sha256(tmp_path/'data/raw/SPY.csv')}}}))
+    return paths
+
+
+def test_cache_audit_reads_only_verified_inputs_and_never_repairs(tmp_path):
+    paths = write_cache(tmp_path)
     before = {str(p): sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
     result = audit_cache(tmp_path)
     assert result['status'] == 'review_required'  # Deliberately incomplete fixed v4 fixture.
     assert result['missing_regular_minutes'] > 0
+    assert len(result['source_sha256']) == 3
+    assert len(result['manifest_sha256']) == 3
+    assert all(before[str(tmp_path/path)] == digest
+               for path, digest in result['manifest_sha256'].items())
     assert before == {str(p): sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
     paths[0].write_bytes(b'corrupt')
     with pytest.raises(ValueError, match='hash mismatch'):
+        audit_cache(tmp_path)
+
+
+# Execute the actual CLI on synthetic disk evidence with network disabled.
+# Only its fixed checkout root is replaced; no private cache is read or changed.
+CLI = r"""
+import socket, sys
+from pathlib import Path
+from cash_cow.intraday import input_audit as audit
+root = Path(sys.argv[1])
+def no_network(*args, **kwargs):
+    raise AssertionError('Historical audit attempted network access')
+socket.socket = no_network
+original = audit.audit_cache
+audit.audit_cache = lambda: original(root)
+raise SystemExit(audit.main())
+"""
+
+
+def run_cli(root):
+    return subprocess.run([sys.executable, '-c', CLI, str(root)],
+                          cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                          text=True, timeout=30)
+
+
+def test_cli_rejects_reference_drift_against_original_manifest(tmp_path):
+    write_cache(tmp_path)
+    reference_path = tmp_path/'data/raw/SPY.csv'
+    reference = pd.read_csv(reference_path, index_col=0)
+    reference['Close'] *= 1.10
+    reference.to_csv(reference_path)
+    before = {str(p): sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report['issues'] == ['invalid_or_unreadable_input_evidence']
+    assert 'close_discrepancies_over_10bps' not in report
+    assert result.stderr == ''
+    assert before == {str(p): sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('kind', ['missing_manifest', 'missing_reference_hash',
+                                  'invalid_hash', 'minute_drift', 'daily_drift'])
+def test_cli_sanitizes_unverifiable_cache_without_diagnostics(tmp_path, kind):
+    paths = write_cache(tmp_path)
+    manifest = tmp_path/'data/manifest.json'
+    if kind == 'missing_manifest':
+        manifest.unlink()
+    elif kind == 'missing_reference_hash':
+        manifest.write_text('{}')
+    elif kind == 'invalid_hash':
+        manifest.write_text(json.dumps({'files': {'SPY': {'sha256': 'private-invalid-value'}}}))
+    else:
+        path = paths[0 if kind == 'minute_drift' else 1]
+        path.write_bytes(path.read_bytes()+b'changed')
+    result = run_cli(tmp_path)
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {
+        'status': 'review_required', 'issues': ['invalid_or_unreadable_input_evidence']}
+    assert result.stderr == ''
+    assert 'private-invalid-value' not in result.stdout
+
+
+@pytest.mark.parametrize('name', ['data/raw/SPY.csv', 'data/manifest.json',
+    'data/raw/intraday/alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz',
+    'data/raw/intraday/alpaca_SPY_1Day_2016-01-01_2025-01-01.csv.manifest.json'])
+def test_source_or_manifest_changes_during_analysis_are_refused(tmp_path, monkeypatch, name):
+    from cash_cow.intraday import input_audit
+    write_cache(tmp_path)
+    # Avoid repeating the nine-year calendar calculation; only the final
+    # integrity guard is under test here, after the real CSV loaders ran.
+    def analyze(*args):
+        path = tmp_path/name
+        path.write_bytes(path.read_bytes()+b'changed')
+        return {'issues': []}
+    monkeypatch.setattr(input_audit, 'diagnose', analyze)
+    with pytest.raises(ValueError, match='evidence changed'):
         audit_cache(tmp_path)

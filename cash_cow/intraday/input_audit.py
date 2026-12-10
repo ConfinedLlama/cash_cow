@@ -3,7 +3,10 @@
 Report all calendar gaps and close discrepancies without repairing prices,
 changing the frozen validator, fetching data or evaluating strategies.
 """
+import hashlib
+import io
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -90,28 +93,51 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
 def audit_cache(root=ROOT):
     """Verify immutable download hashes before reading the fixed v4 cache."""
     raw = root/'data/raw/intraday'
-    frames, sources = {}, {}
+    frames, sources, manifests = {}, {}, {}
+
+    def read_manifest(path):
+        content = path.read_bytes()
+        manifests[str(path.relative_to(root))] = hashlib.sha256(content).hexdigest()
+        return json.loads(content)
+
+    def read_csv(path, expected, **kwargs):
+        # Parse the bytes that were verified, not a second pathname read that
+        # could belong to a different download or an accidental local edit.
+        if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+            raise ValueError('Invalid cached input hash')
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        if digest != expected:
+            raise ValueError('Cached input hash mismatch')
+        sources[str(path.relative_to(root))] = digest
+        return pd.read_csv(io.BytesIO(content), **kwargs)
+
     for timeframe in ('1Min', '1Day'):
         path = raw/f'alpaca_SPY_{timeframe}_2016-01-01_2025-01-01.csv.gz'
-        manifest = json.loads(path.with_suffix('.manifest.json').read_text())
-        digest = sha256(path)
-        if digest != manifest['sha256']:
-            raise ValueError('Cached input hash mismatch')
-        frames[timeframe] = pd.read_csv(path, usecols=['timestamp'] if timeframe == '1Min' else ['timestamp', 'close'])
-        sources[str(path.relative_to(root))] = digest
+        manifest = read_manifest(path.with_suffix('.manifest.json'))
+        frames[timeframe] = read_csv(path, manifest['sha256'], compression='gzip',
+                                    usecols=['timestamp'] if timeframe == '1Min' else ['timestamp', 'close'])
     minute_index = pd.DatetimeIndex(pd.to_datetime(frames['1Min'].timestamp, utc=True))
     daily = frames['1Day']
     daily.index = pd.DatetimeIndex(pd.to_datetime(daily.timestamp, utc=True)).tz_convert(NY).tz_localize(None).normalize()
     reference_path = root/'data/raw/SPY.csv'
-    reference = pd.read_csv(reference_path, index_col=0, parse_dates=True)
-    sources[str(reference_path.relative_to(root))] = sha256(reference_path)
+    reference_manifest = read_manifest(root/'data/manifest.json')
+    reference = read_csv(reference_path, reference_manifest['files']['SPY']['sha256'],
+                         index_col=0, parse_dates=True)
     result = diagnose(minute_index, daily.close, reference.Close, '2016-01-01', '2025-01-01')
+    if any(sha256(root/path) != digest for path, digest in {**sources, **manifests}.items()):
+        raise ValueError('Cached input evidence changed during audit')
     result['source_sha256'] = sources
+    result['manifest_sha256'] = manifests
     return result
 
 
 def main():
-    result = audit_cache()
+    try:
+        result = audit_cache()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
+        print(json.dumps({'status': 'review_required', 'issues': ['invalid_or_unreadable_input_evidence']}))
+        return 2
     print(json.dumps(result, indent=2, allow_nan=False))
     return 2 if result['issues'] else 0
 
