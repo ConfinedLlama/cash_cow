@@ -166,3 +166,12 @@ It does not fetch data, repair state, authorize trading or certify complete-mont
 Open and upcoming sessions appear separately with timezone-aware opening and closing boundaries.
 Their calendar status does not certify that the service is running or that any trade occurred.
 They receive no final accounting return and do not enter the elapsed-session denominator until the scheduled close, including early closes.
+
+
+## Numeric reporting limits
+
+Monthly segments compound closing/opening NAV ratios directly so rounding a severe loss does not erase a later recovery.
+Finite inputs alone do not guarantee representable aggregate metrics.
+The reporter rejects overflowed fees, nonfinite returns or displayed percentages, and underflowed positive growth factors before writing a daily report.
+These guards do not validate source authenticity, resolve missing sessions or establish complete-month coverage.
+Synthetic extreme-NAV regression cases test arithmetic behavior, not observed trading outcomes.

@@ -117,11 +117,17 @@ def load_performance(path: Path, report_day: date, coverage_state: Path | None =
         if not equity:
             equity.append(opening)
         equity.append(closing)
-        ret = closing / opening - 1
+        gross = closing / opening
+        ret = gross - 1
         returns.append(ret)
         month = session.strftime("%Y-%m")
-        monthly[month] = monthly.get(month, 1.0) * (1 + ret)
+        # Preserve a small positive ratio instead of subtracting/re-adding one,
+        # which can round a severe loss to zero and erase a later recovery.
+        monthly[month] = monthly.get(month, 1.0) * gross
         fees += row["fees"]
+        if (not all(math.isfinite(value) for value in (gross, ret * 100, monthly[month], fees))
+                or gross <= 0 or monthly[month] <= 0):
+            raise ValueError('Unrepresentable performance aggregate')
         previous_day, previous_nav = session, closing
     monthly = {month: value - 1 for month, value in monthly.items()}
     peak = equity[0]
@@ -129,12 +135,18 @@ def load_performance(path: Path, report_day: date, coverage_state: Path | None =
     for nav in equity:
         peak = max(peak, nav)
         drawdown = min(drawdown, nav / peak - 1)
+    observed_return = equity[-1] / equity[0] - 1
+    net_pnl = equity[-1] - equity[0]
+    if not all(math.isfinite(value) for value in (
+            observed_return * 100, net_pnl, drawdown * 100,
+            *(value * 100 for value in monthly.values()))):
+        raise ValueError('Unrepresentable performance aggregate')
     return {
         "mode": data["mode"], "strategy_id": strategy,
         "sha256": hashlib.sha256(raw).hexdigest(), "sessions": len(rows),
         "first_session": rows[0]["session_date"], "last_session": rows[-1]["session_date"],
-        "last_session_return": returns[-1], "observed_return": equity[-1] / equity[0] - 1,
-        "observed_net_pnl": equity[-1] - equity[0], "session_close_drawdown": drawdown,
+        "last_session_return": returns[-1], "observed_return": observed_return,
+        "observed_net_pnl": net_pnl, "session_close_drawdown": drawdown,
         "fees_already_in_nav": fees, "observed_monthly_returns": monthly,
         "cost_basis": data.get("cost_basis"),
         "coverage": load_coverage(coverage_state, data),
