@@ -21,3 +21,10 @@ All 104 remain flagged by the original validator.
 The twenty close discrepancies and twelve exchange-local boundary rows also remain unresolved.
 Do not interpret correspondence as causation, price repair, a gap exemption, or permission to run v4.
 Any future halt-aware execution treatment needs a separately declared evaluation plan with frozen costs and leakage controls before strategy results are inspected.
+
+## Unreadable or invalid evidence
+
+The CLI returns exit 2 and the fixed issue `invalid_or_unreadable_halt_evidence` when cache or halt-reference loading, validation or serialization fails.
+It emits no traceback, private reference value, local path or overlap counts for invalid evidence.
+Valid inputs still retain all original cache issues and keep fully contained, partially overlapping and outside-known-halt minutes separate.
+This error boundary changes reporting only and does not repair evidence or exempt missing minutes.

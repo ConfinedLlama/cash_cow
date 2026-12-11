@@ -71,8 +71,15 @@ def audit_halts(root=ROOT):
 
 
 def main():
-    result = audit_halts()
-    print(json.dumps(result, indent=2, allow_nan=False))
+    try:
+        result = audit_halts()
+        rendered = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
+        # Timestamp/JSON parsers can embed private reference values in errors.
+        print(json.dumps({'status': 'review_required',
+                          'issues': ['invalid_or_unreadable_halt_evidence']}))
+        return 2
+    print(rendered)
     return 2 if result['unchanged_input_issues'] else 0
 
 

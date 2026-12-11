@@ -68,3 +68,45 @@ def test_cli_keeps_original_failure_even_when_all_gaps_overlap(tmp_path, monkeyp
     monkeypatch.setattr(halt_audit, 'audit_halts', lambda: result)
     assert halt_audit.main() == 2
     assert json.loads(capsys.readouterr().out)['unchanged_input_issues'] == ['missing_regular_minutes']
+
+
+@pytest.mark.parametrize('failure', ['private_timestamp', 'malformed_json', 'missing_reference'])
+def test_cli_sanitizes_invalid_halt_reference(tmp_path, failure):
+    import json
+    import subprocess
+    import sys
+
+    marker = 'PRIVATE_SYNTHETIC_HALT_TIMESTAMP'
+    path = tmp_path/'configs/historical_mwcb_2020.json'
+    path.parent.mkdir()
+    reference = {'source': 'https://example.test/synthetic', 'published': '2021-03-31',
+                 'halts': [gap(start=marker)]}
+    if failure != 'missing_reference':
+        path.write_text(marker if failure == 'malformed_json' else json.dumps(reference))
+    script = r'''
+import socket, sys
+from pathlib import Path
+from cash_cow.intraday import halt_audit as audit
+root = Path(sys.argv[1])
+def no_network(*args, **kwargs):
+    raise AssertionError('Offline diagnostic attempted network access')
+socket.socket = no_network
+# The separately tested cache diagnostic is replaced by a synthetic gap;
+# reference loading, validation, classification and CLI serialization are real.
+audit.audit_cache = lambda root: {
+    'status': 'review_required', 'issues': ['missing_regular_minutes'],
+    'source_sha256': {}, 'missing_intervals': [{
+        'start': '2020-03-09T13:34:00Z', 'end_exclusive': '2020-03-09T13:35:00Z', 'minutes': 1}]}
+original = audit.audit_halts
+audit.audit_halts = lambda: original(root)
+raise SystemExit(audit.main())
+'''
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {'status': 'review_required',
+        'issues': ['invalid_or_unreadable_halt_evidence']}
+    assert result.stderr == ''
+    assert marker not in result.stdout and str(tmp_path) not in result.stdout
+    assert before == {p: p.read_bytes() for p in before}
