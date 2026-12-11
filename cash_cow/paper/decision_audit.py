@@ -106,6 +106,8 @@ def audit(directory, config, now=None):
         except (ValueError, TypeError):
             errors['invalid_usage_date'] += 1
             continue
+        if date.fromisoformat(day) > now.astimezone(ZoneInfo('America/New_York')).date():
+            errors['future_usage_date'] += 1
         if not isinstance(attempts, dict):
             errors['invalid_usage_day'] += 1
             continue
@@ -121,6 +123,10 @@ def audit(directory, config, now=None):
                 diagnostic_attempts += 1
             elif slot not in records:
                 errors['market_usage_without_decision'] += 1
+            elif records[slot]['context']['session_date'] != day:
+                # A slot can exist while being copied into another day's
+                # allowance. Preserve its count, but never certify that join.
+                errors['market_usage_session_mismatch'] += 1
             values = attempt.get('usage', {})
             if not isinstance(values, dict):
                 errors['invalid_token_usage'] += 1

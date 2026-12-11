@@ -2,6 +2,9 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -172,3 +175,91 @@ def test_feature_bar_timing_is_independent_of_hash_and_quote_validity(tmp_path, 
     assert result['status'] == 'review_required'
     assert result['errors']['invalid_feature_bar_timing'] == 1
     assert result['unique_records'] == 1  # Preserve the invalid trial evidence.
+
+
+# Run the real argument parser, evidence loaders and renderer in a child process.
+# The fixed checkout path and clock are replaced; network access is prohibited.
+CLI = r"""
+from datetime import datetime, timezone
+from pathlib import Path
+import socket, sys
+from cash_cow.paper import decision_audit as audit
+root = Path(sys.argv[1])
+audit.__file__ = str(root/'cash_cow/paper/decision_audit.py')
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        instant = datetime(2026, 11, 5, 16, tzinfo=timezone.utc)
+        return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+audit.datetime = Clock
+def no_network(*args, **kwargs):
+    raise AssertionError('Decision audit attempted network access')
+socket.socket = no_network
+sys.argv = ['decision_audit', '--config', 'paper_ai_v1']
+audit.main()
+"""
+
+
+def cli_fixture(root):
+    directory = root/'data/telemetry/paper_ai_v1'
+    directory.mkdir(parents=True)
+    (root/'configs').mkdir()
+    write(root/'configs/paper_ai_v1.json', CONFIG)
+    slot, _ = fixture(directory)
+    return directory, slot
+
+
+def run_cli(root):
+    return subprocess.run([sys.executable, '-c', CLI, str(root)],
+                          cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                          text=True, timeout=15)
+
+
+@pytest.mark.parametrize('kind,expected', [
+    ('wrong_day', 'market_usage_session_mismatch'),
+    ('future_setup', 'future_usage_date'),
+])
+def test_cli_rejects_cross_date_usage_without_discarding_attempts(tmp_path, kind, expected):
+    directory, slot = cli_fixture(tmp_path)
+    usage_path = directory/'ai_subscription_usage.json'
+    usage = json.loads(usage_path.read_text())
+    if kind == 'wrong_day':
+        usage['2026-11-04'] = {slot: usage['2026-11-05'][slot]}
+    else:
+        usage['2026-11-06'] = {'preflight-future': {'status': 'failed'}}
+    write(usage_path, usage)
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report['errors'] == {expected: 1}
+    assert report['unique_records'] == 1
+    assert sum(sum(counts.values()) for counts in report['subscription_attempts'].values()) == 3
+    assert result.stderr == ''
+    assert all(word not in result.stdout for word in ['private-', slot, 'preflight-future'])
+    assert before == {p: p.read_bytes() for p in before}
+
+
+def test_cli_accepts_stable_usage_and_preserves_failed_setup_attempt(tmp_path):
+    directory, slot = cli_fixture(tmp_path)
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['status'] == 'integrity_checks_passed'
+    assert report['preflight_attempts'] == 1
+    assert report['subscription_attempts'] == {'2026-11-05': {'completed': 1, 'failed': 1}}
+    assert before == {p: p.read_bytes() for p in before}
+
+
+def test_usage_future_day_is_measured_in_new_york_not_utc(tmp_path):
+    fixture(tmp_path)
+    p = tmp_path/'ai_subscription_usage.json'
+    usage = json.loads(p.read_text())
+    usage['2026-11-06'] = {'diagnostic-future': {'status': 'failed'}}
+    write(p, usage)
+    # November 6 UTC is still November 5 in the account's budget timezone.
+    result = audit(tmp_path, CONFIG, datetime(2026, 11, 6, 1, tzinfo=timezone.utc))
+    assert result['errors'] == {'future_usage_date': 1}
+    assert result['diagnostic_attempts'] == 1
+    assert result['subscription_attempts']['2026-11-06'] == {'failed': 1}
