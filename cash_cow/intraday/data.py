@@ -19,6 +19,17 @@ RAW=ROOT/'data/raw/intraday'
 URL='https://historicaldata.net/file/stocks_sample_2022H2.zip'
 
 def validate_bars(bars,daily):
+    # Daily order is causal: features use shift(1) before mapping to sessions.
+    # Reject malformed sources rather than silently sorting or repairing them.
+    if (daily.empty or not isinstance(daily.index,pd.DatetimeIndex)
+            or daily.index.tz is not None or daily.index.hasnans
+            or daily.index.has_duplicates or not daily.index.is_monotonic_increasing
+            or not daily.index.equals(daily.index.normalize())):
+        raise ValueError('Invalid daily date index')
+    if ('close' not in daily or not pd.api.types.is_numeric_dtype(daily.close)
+            or pd.api.types.is_bool_dtype(daily.close)
+            or not np.isfinite(daily.close.to_numpy()).all() or (daily.close<=0).any()):
+        raise ValueError('Invalid daily close observations')
     if bars.empty or bars.index.tz is None or bars.index.has_duplicates or not bars.index.is_monotonic_increasing:
         raise ValueError('Empty, duplicate, unordered or timezone-naive bars')
     cols=['open','high','low','close','volume']

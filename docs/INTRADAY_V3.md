@@ -89,3 +89,12 @@ Reproduce this pilot:
 ```
 
 Do not promote a rule from this pilot alone. Freeze it, test it over multiple independent market regimes with realistic costs, then log prospective paper signals before outcomes. A subsequent change needs a new trial entry and fresh evaluation.
+
+
+## Daily-source chronology validation
+
+Daily observations must have unique, increasing, timezone-naive midnight dates and finite positive non-boolean closes before features are computed.
+This is a causal requirement: daily lag operations follow row order, so reversed source rows could otherwise use a future close as the previous close even when the sets of dates match.
+The validator rejects invalid evidence without sorting, dropping, filling or rewriting source prices.
+Both the cached sample loader and multi-year preparation share this gate.
+Valid sources retain the original session coverage checks and close-discrepancy diagnostics; the 10 bp independent-source threshold and historical holdout are unchanged.
