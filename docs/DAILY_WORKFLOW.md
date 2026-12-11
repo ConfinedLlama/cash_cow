@@ -1,6 +1,12 @@
 # Daily research and engineering workflow
 
-Authorized on November 3, 2026: maintain this repository, make and push meaningful improvements, and provide a report summarizing all daily commits. Target 3–6 commits per Singapore calendar day through **December 31, 2026 inclusive**. The initial setup has three commits. Subsequent runs choose a random target within that range, including the report commit. Randomness affects the target count, not strategy logic, evidence standards or tests.
+Authorized on November 3, 2026: maintain this repository, make and push meaningful improvements, and provide a report summarizing all daily commits.
+On December 11, the user increased the target to **8-10 meaningful commits and 8-10 successful pushes per Singapore calendar day**, through **December 31, 2026 inclusive**.
+Each successful push should advance the remote with one independently validated commit, including the daily report commit.
+Retries and no-op pushes do not count toward the target.
+Subsequent new daily batches choose a random target within that range.
+Preserve completed batches and their original targets; do not create catch-up commits.
+Randomness affects the target count, not strategy logic, evidence standards or tests.
 
 ## Schedule and scope
 
@@ -8,15 +14,27 @@ The Codex heartbeat `cash-cow-daily-research-commits-and-report` runs in the exi
 
 The user authorized normal GitHub commits/pushes and research iteration, and subsequently authorized setting up and starting the Alpaca paper runner on November 3. Read [PAPER_RUNNER.md](PAPER_RUNNER.md) and verify actual service/telemetry status. Do not represent simulated paper executions as funded trading, activate funded execution, alter a running strategy, or increase live risk during daily maintenance. Keep candidate strategy changes separate from the running frozen paper version.
 
-The 3–6 count is a work target. Never use empty commits, arbitrary code churn, artificial patch splitting or failing code to hit it. If fewer meaningful changes can be supported, report the actual count and reason. Count the daily report toward the maximum. Weekends/holidays may support engineering work but do not create new market sessions.
+The 8-10 count is a work target.
+Never use empty commits, arbitrary code churn, artificial patch splitting or failing code to hit it.
+If fewer meaningful changes can be supported, report the actual commit and successful-push counts and the concrete reason.
+Count the daily report toward the maximum.
+Weekends/holidays may support engineering work but do not create new market sessions.
 
 ## Start, recovery and concurrency
 
 1. Use `/Users/matthiasjoseph/Desktop/cash_cow`. Check origin is `https://github.com/ConfinedLlama/cash_cow.git`, inspect branch/status, fetch origin and review divergence. Continue on main only when safe. Preserve unrelated user edits and never reset or force-push them away.
 2. Create `.local/daily/` if absent, then atomically create its `run.lock` directory. Record the run/chat identifier and start timestamp inside. An existing lock means inspect the owning run; do not delete it solely because it is old. Resume only after confirming no concurrent worker is active. Release your lock after completion/failure handling.
 3. Read `.local/daily/YYYY-MM-DD.json`, today's Git history, remote history and any existing daily report. If the day is completed, do not create another batch. If interrupted, reconstruct progress from actual Git hashes before resuming. A failed push is retried with the existing commits, not duplicate changes.
-4. For a new day, choose `secrets.randbelow(4) + 3` once and persist `date`, `target_commits`, `starting_head`, `status`, and `commits` to that JSON file using a temporary file and atomic replacement. Record today's existing commits and reserve room for the report. Respect a six-commit cap on this automation's daily work. Never reroll the target to justify more activity.
-5. Record each new commit hash immediately. Before further mutations, verify the date still matches the state file and remains within the schedule. If a run crosses midnight, stop its old-day batch and report the actual dates; do not backdate. Only mark completed after push verification and a delivered daily summary.
+4. For a new day, choose `secrets.randbelow(3) + 8` once and persist `date`, `target_commits`, `starting_head`, `status`, `commits`, and `pushed_commits` to that JSON file using a temporary file and atomic replacement.
+   Record today's existing commits and reserve room for the report.
+   Respect a ten-commit cap on this automation's daily work.
+   Never reroll the target to justify more activity.
+5. Record each new commit hash immediately.
+   Push that validated commit and append its hash to `pushed_commits` only after exact remote verification.
+   Resume interrupted work by checking actual remote history and pushing only outstanding commits, without duplicating changes or counting retries.
+   Before further mutations, verify the date still matches the state file and remains within the schedule.
+   If a run crosses midnight, stop its old-day batch and report the actual dates; do not backdate.
+   Only mark completed after push verification and a delivered daily summary.
 
 The local state is a recovery aid, not proof of push success. Verify remote history directly. If a report already exists, inspect and update it deliberately rather than overwriting it with a fresh template.
 
@@ -44,7 +62,11 @@ For each coherent change, document the problem and behavior change, run relevant
 
 Use truthful commit messages; commits should each serve a reviewable purpose. Run `.venv/bin/python -m pytest -q` for integration checks after code changes and `git diff --cached --check` before committing. Do not claim results from tests that did not run. Tests may use local synthetic fixtures; mark them as tests rather than trading evidence.
 
-Push normally to `origin/main` after required checks. If remote history moved, inspect and integrate safely; stop and report an unresolved conflict rather than forcing. Compare local HEAD with `git ls-remote origin refs/heads/main` after the push. Report failures explicitly.
+Push each independently validated commit normally to `origin/main` after its required checks, instead of batching the day's commits into one push.
+If remote history moved, inspect and integrate safely; stop and report an unresolved conflict rather than forcing.
+Compare local HEAD with `git ls-remote origin refs/heads/main` after each push and record the verified commit hash.
+Only a successful push that advances the remote counts; retries and already-up-to-date pushes do not.
+Report failures explicitly.
 
 ## Daily report
 
@@ -77,7 +99,11 @@ subset. It reads files only and does not modify the running exporter.
 
 The tool writes `reports/daily/YYYY-MM-DD.md` once and refuses accidental overwrite. It reads Git/history and supplied evidence; it does not execute trades or push code. Complete every PENDING review item before committing. Do not treat a stored verification file as a newly run experiment.
 
-Include all changes and rationale, tests actually run, results versus the previous frozen baseline, rejected hypotheses, limitations, blockers, next steps, and actual versus target commit count. Distinguish historical simulation, prospective paper and live records. For verified complete calendar months report geometric monthly return, profitable months, 10%-target months, worst month and drawdown. For partial or missing coverage explicitly mark these unavailable; do not annualize sparse sessions or treat inactivity as zero return without evidence. For actual sessions also review fees, spread/slippage, turnover, fill/reject rates, exposure, stale data, reconciliation and risk breaches when those records exist.
+Include all changes and rationale, tests actually run, results versus the previous frozen baseline, rejected hypotheses, limitations, blockers, next steps, and actual versus target commit and successful-push counts.
+Distinguish historical simulation, prospective paper and live records.
+For verified complete calendar months report geometric monthly return, profitable months, 10%-target months, worst month and drawdown.
+For partial or missing coverage explicitly mark these unavailable; do not annualize sparse sessions or treat inactivity as zero return without evidence.
+For actual sessions also review fees, spread/slippage, turnover, fill/reject rates, exposure, stale data, reconciliation and risk breaches when those records exist.
 
 The reporting tool's optional JSON schema is one frozen strategy and one mode per file:
 
