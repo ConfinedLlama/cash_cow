@@ -138,3 +138,50 @@ def test_empty_response_has_no_invented_metadata():
     result = summarize_response({'trades': {}, 'next_page_token': None}, START, END)
     assert result['metadata_groups'] == []
     assert result['records_missing_conditions'] == result['records_missing_tape'] == 0
+
+
+@pytest.mark.parametrize('changed', ['response.json', 'manifest.json', ''])
+def test_cli_refuses_evidence_changed_after_analysis(tmp_path, changed):
+    import subprocess
+    import sys
+
+    path = tmp_path/'response.json'
+    path.write_text(json.dumps(response()))
+    meta = tmp_path/'manifest.json'
+    meta.write_text(json.dumps({'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
+        'symbol': 'SPY', 'feed': 'sip', 'probes': [{
+            'start': START, 'end_exclusive': END, 'response_file': path.name,
+            'response_sha256': sha256(path), 'http_status': 200,
+            'observed_at': '2023-06-06T00:00:00Z'}]}))
+    script = r'''
+import socket, sys
+from pathlib import Path
+from cash_cow.intraday import trade_audit as audit
+manifest, changed = Path(sys.argv[1]), sys.argv[2]
+def no_network(*args, **kwargs):
+    raise AssertionError('Offline diagnostic attempted network access')
+socket.socket = no_network
+original = audit.summarize_response
+def summarize(*args, **kwargs):
+    result = original(*args, **kwargs)
+    if changed:
+        path = manifest.parent/changed
+        path.write_bytes(path.read_bytes()+b'\n')
+    return result
+audit.summarize_response = summarize
+sys.argv = ['trade_audit', str(manifest)]
+raise SystemExit(audit.main())
+'''
+    result = subprocess.run([sys.executable, '-c', script, str(meta), changed],
+                            capture_output=True, text=True, timeout=10)
+    if changed:
+        assert result.returncode == 2
+        assert json.loads(result.stdout) == {'status': 'review_required',
+            'issues': ['invalid_or_unreadable_probe_evidence']}
+    else:
+        assert result.returncode == 0
+        report = json.loads(result.stdout)
+        assert report['manifest_sha256'] == sha256(meta)
+        assert report['probes'][0]['response_sha256'] == sha256(path)
+        assert report['probes'][0]['returned_records'] == 1
+    assert result.stderr == ''

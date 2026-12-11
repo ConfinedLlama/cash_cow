@@ -1,6 +1,7 @@
 """Offline audit of bounded historical SPY trade probes, not gap exemptions."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -72,36 +73,45 @@ def audit_snapshot(manifest_path, now=None):
     now = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
     if pd.isna(now) or now.tz is None:
         raise ValueError('Audit time must include timezone')
-    manifest = json.loads(manifest_path.read_text())
+    manifest_raw = manifest_path.read_bytes()
+    manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
+    manifest = json.loads(manifest_raw)
     if (manifest['endpoint'] != 'https://data.alpaca.markets/v2/stocks/trades'
             or manifest['symbol'] != 'SPY' or manifest['feed'] != 'sip'):
         raise ValueError('Unrecognized historical probe source')
-    results, seen = [], set()
+    results, seen, response_hashes = [], set(), {}
     for probe in manifest['probes']:
         name = probe['response_file']
         if not isinstance(name, str) or Path(name).name != name or name in seen:
             raise ValueError('Invalid or duplicate response file')
         seen.add(name)
         path = manifest_path.parent/name
-        if sha256(path) != probe['response_sha256']:
+        response_raw = path.read_bytes()
+        digest = hashlib.sha256(response_raw).hexdigest()
+        if digest != probe['response_sha256']:
             raise ValueError('Probe response hash mismatch')
+        response_hashes[path] = digest
         if probe['http_status'] != 200:
             raise ValueError('Probe response was not successful')
         observed = pd.Timestamp(probe['observed_at'])
         if (pd.isna(observed) or observed.tz is None or observed > now
                 or observed < pd.Timestamp(probe['end_exclusive'])):
             raise ValueError('Invalid observation timestamp')
-        summary = summarize_response(json.loads(path.read_text()), probe['start'], probe['end_exclusive'])
+        summary = summarize_response(json.loads(response_raw), probe['start'], probe['end_exclusive'])
         results.append({'start': probe['start'], 'end_exclusive': probe['end_exclusive'],
                         'response_sha256': probe['response_sha256'], **summary})
     if not results:
         raise ValueError('No probe evidence')
-    return {'audit_version': '1.1', 'manifest_sha256': sha256(manifest_path), 'probes': results,
+    if (sha256(manifest_path) != manifest_hash
+            or any(sha256(path) != digest for path, digest in response_hashes.items())):
+        raise ValueError('Probe evidence changed during audit')
+    return {'audit_version': '1.2', 'manifest_sha256': manifest_hash, 'probes': results,
             'limits': 'Returned records from one provider only. Empty responses do not prove a halt '
                       'or absence of trading. Partial responses are lower bounds. No OHLC reconstruction, '
                       'bar eligibility classification, source repair or permission to run a strategy. '
                       'Metadata groups count returned records, not distinct trades or eligible closing prices; '
-                      'missing metadata stays unknown. Condition labels are vendor data, not instructions.'}
+                      'missing metadata stays unknown. Condition labels are vendor data, not instructions. '
+                      'Parsed bytes match recorded hashes; final checks are not an atomic filesystem snapshot.'}
 
 
 def main():

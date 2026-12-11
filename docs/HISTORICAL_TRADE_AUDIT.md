@@ -47,3 +47,11 @@ Keep combinations together: a record carrying both F and I is not evidence of tw
 The [Alpaca aggregation rules](https://docs.alpaca.markets/us/docs/market-data-faq) distinguish tape and bar type and apply the strictest rule across a trade's conditions.
 The diagnostic does not implement those rules, authenticate historical rule versions, identify corrections or reconstruct an official close.
 Use the groups to scope the next evidence request, not to replace prices or relax the historical validator.
+
+
+## Evidence consistency
+
+Version 1.2 parses the exact manifest and response bytes whose hashes it records, then rechecks those files before returning statistics.
+An observed change to either a response or the manifest produces the existing sanitized review-required result without trade counts.
+These checks detect ordinary changes during analysis but are not an atomic filesystem snapshot; changes after the final check or reverted between reads may escape detection.
+Matching local hashes do not independently authenticate the provider or establish trade eligibility.
