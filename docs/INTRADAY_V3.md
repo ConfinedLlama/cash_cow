@@ -98,3 +98,12 @@ This is a causal requirement: daily lag operations follow row order, so reversed
 The validator rejects invalid evidence without sorting, dropping, filling or rewriting source prices.
 Both the cached sample loader and multi-year preparation share this gate.
 Valid sources retain the original session coverage checks and close-discrepancy diagnostics; the 10 bp independent-source threshold and historical holdout are unchanged.
+
+## Independent multi-year reference validation
+
+Multi-year preparation requires finite numeric closes, dividends and split observations for every aligned independent-reference date before comparing prices or computing features.
+Closes must be positive and dividends nonnegative; boolean values, missing observations and malformed fields fail validation.
+This prevents a missing close from disappearing inside a maximum-discrepancy reduction or an infinite dividend from entering the feature calculations.
+The existing 10 bp cross-provider limit and rejection of nonzero SPY splits still apply.
+Validation fails without repairing raw evidence or writing a successful `manifest_v4.json` for the invalid input.
+The regression suite exercises `--validate-only` on a complete synthetic 2016-2024 NYSE calendar with networking disabled, including a valid control.

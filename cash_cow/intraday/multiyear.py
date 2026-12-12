@@ -11,6 +11,18 @@ from .followup import rest_of_day_decisions
 from .engine import simulate,metrics,monthly
 from .run import reconcile,plot
 
+def validate_reference_observations(reference):
+    columns=['Close','Dividends','Stock Splits']
+    if not set(columns).issubset(reference.columns) or any(
+        not pd.api.types.is_numeric_dtype(reference[column]) or
+        pd.api.types.is_bool_dtype(reference[column]) for column in columns
+    ):
+        raise ValueError('Invalid independent reference observations')
+    values=reference[columns].to_numpy(dtype=float)
+    if (not np.isfinite(values).all() or (reference.Close<=0).any() or
+            (reference.Dividends<0).any()):
+        raise ValueError('Invalid independent reference observations')
+
 def load_alpaca():
     frames={};files={}
     for timeframe in ['1Min','1Day']:
@@ -23,7 +35,7 @@ def load_alpaca():
         frames[timeframe]=f;files[str(p.relative_to(ROOT))]=m
     daily=frames['1Day'];daily.index=daily.index.tz_localize(None).normalize()
     other=pd.read_csv(ROOT/'data/raw/SPY.csv',index_col=0,parse_dates=True).reindex(daily.index)
-    if other.Dividends.isna().any():raise ValueError('Missing independent dividend observations')
+    validate_reference_observations(other)
     discrepancy=(other.Close/daily.close-1).abs()*10000
     if discrepancy.max()>10:raise ValueError('API/Yahoo daily prices differ by more than 10 bp; investigate before running')
     daily['dividend']=other.Dividends
