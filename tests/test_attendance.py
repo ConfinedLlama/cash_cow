@@ -1,6 +1,9 @@
 """Synthetic exchange schedules and events, not trading evidence."""
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -107,3 +110,78 @@ def test_state_change_between_reads_invalidates_completed_evidence(tmp_path, mon
     result = audit(tmp_path, CALENDAR, '2026-11-04', 4, NOW)
     assert result['counts']['unverifiable'] == 3
     assert 'state_changed_during_audit' in result['issues']
+
+
+# Run the real CLI against synthetic disk records. Only root/clock and a
+# deterministic competing write differ; network use is prohibited.
+CLI = r"""
+from datetime import datetime, timezone
+from pathlib import Path
+import socket, sys
+from cash_cow.paper import attendance as module
+root, race = Path(sys.argv[1]), sys.argv[2]
+module.__file__ = str(root/'cash_cow/paper/attendance.py')
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        instant = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
+        return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+module.datetime = Clock
+def no_network(*args, **kwargs):
+    raise AssertionError('Attendance audit attempted network access')
+socket.socket = no_network
+original = module.health_audit
+def health(*args, **kwargs):
+    result = original(*args, **kwargs)
+    directory = root/'data/telemetry/paper_ai_v1'
+    if race == 'events': (directory/'events.jsonl').write_text('')
+    elif race == 'removed_events': (directory/'events.jsonl').unlink()
+    return result
+module.health_audit = health
+original_timestamp = module.timestamp
+def timestamp(value):
+    result = original_timestamp(value)
+    if value == '2026-11-04T14:30:00+00:00' and race.startswith('late_'):
+        path = root/'data/telemetry/paper_ai_v1'/('state.json' if race == 'late_state' else 'events.jsonl')
+        path.write_bytes(path.read_bytes()+b'\n')
+    return result
+module.timestamp = timestamp
+sys.argv = ['attendance', '--calendar', str(root/'calendar.json'),
+            '--start', '2026-11-04', '--sessions', '4']
+module.main()
+"""
+
+
+def run_cli(root, race):
+    return subprocess.run([sys.executable, '-c', CLI, str(root), race],
+                          cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                          text=True, timeout=15)
+
+
+@pytest.mark.parametrize('race', ['events', 'removed_events', 'late_state', 'late_events'])
+def test_cli_changed_event_evidence_cannot_certify_attendance(tmp_path, race):
+    directory = tmp_path/'data/telemetry/paper_ai_v1'
+    directory.mkdir(parents=True)
+    fixture(directory)
+    (tmp_path/'calendar.json').write_text(json.dumps(CALENDAR))
+    result = run_cli(tmp_path, race)
+    assert result.returncode == 2, result.stderr
+    report = json.loads(result.stdout)
+    assert report['counts'] == {'unverifiable': 3, 'scheduled': 1}
+    assert 'evidence_changed_or_unreadable_during_audit' in report['issues']
+    assert all(row['event_coverage'] is None for row in report['sessions'])
+    assert result.stderr == ''
+
+
+def test_cli_unchanged_calendar_and_evidence_keep_missing_and_future_dates(tmp_path):
+    directory = tmp_path/'data/telemetry/paper_ai_v1'
+    directory.mkdir(parents=True)
+    fixture(directory)
+    (tmp_path/'calendar.json').write_text(json.dumps(CALENDAR))
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path, 'none')
+    assert result.returncode == 2  # Missing sessions are still an honest failure.
+    report = json.loads(result.stdout)
+    assert report['counts'] == {'no_local_attendance_issue': 1, 'missing': 2, 'scheduled': 1}
+    assert report['issues'] == ['elapsed_sessions_require_review']
+    assert before == {p: p.read_bytes() for p in before}

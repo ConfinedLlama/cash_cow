@@ -106,6 +106,19 @@ def audit(directory, snapshot, start, count=20, now=None):
             status = 'incomplete' if reasons else 'no_local_attendance_issue'
         rows.append({'date': day, 'status': status, 'reasons': reasons,
                      'event_coverage': health['sessions'].get(day, {}).get('event_coverage')})
+    try:
+        # The standalone CLI must not certify observations from a journal
+        # replaced after health read it, even if state.json stayed unchanged.
+        for name in ('state.json', 'events.jsonl'):
+            digest = hashlib.sha256((directory/name).read_bytes()).hexdigest()
+            if digest != health['source_sha256'].get(name):
+                raise ValueError()
+    except (OSError, ValueError):
+        issues.append('evidence_changed_or_unreadable_during_audit')
+        for row in rows:
+            if row['status'] not in ('scheduled', 'in_progress'):
+                row['status'] = 'unverifiable'
+            row['event_coverage'] = None
     counts = Counter(row['status'] for row in rows)
     elapsed = sum(now >= closed for _, _, closed in expected)
     if any(counts[k] for k in ('missing', 'incomplete', 'unverifiable')):
@@ -118,7 +131,7 @@ def audit(directory, snapshot, start, count=20, now=None):
         'calendar_observed_at': snapshot['fetched_at'],
         'calendar_sha256': hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest(),
         'state_sha256': state_hash, 'health_source_sha256': health['source_sha256'],
-        'limits': 'Calendar completeness/authenticity requires independent verification. Local attendance is not successful data coverage, broker reconciliation or strategy performance. In-progress/future sessions are not completed samples. No returns are inferred; missing and blocked sessions stay in the fixed denominator. Files are read separately; retry concurrent changes.',
+        'limits': 'Calendar completeness/authenticity requires independent verification. Local attendance is not successful data coverage, broker reconciliation or strategy performance. In-progress/future sessions are not completed samples. No returns are inferred; missing and blocked sessions stay in the fixed denominator. State/event hashes were rechecked, but reads are not atomic; writes after the final check or reverted between reads may escape detection.',
     }
 
 
