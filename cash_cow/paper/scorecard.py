@@ -259,50 +259,33 @@ def verify_reporting_evidence(directory, performance, operating, coverage, state
         raise ValueError('Scorecard evidence changed or is unverifiable; retry or reconcile') from None
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--fetch', type=Path, help='Create an immutable private reference snapshot')
-    group.add_argument('--snapshot', type=Path, help='Read an existing reference snapshot')
-    parser.add_argument('--calendar', required=True, type=Path,
-                        help='Independent full twenty-session Alpaca calendar snapshot')
-    args = parser.parse_args()
-    now = datetime.now(timezone.utc)
-    calendar_raw = args.calendar.read_bytes()
+def build_report(path, calendar_path, root=ROOT, now=None):
+    """Recompute the existing scorecard offline from saved source evidence."""
+    now = now or datetime.now(timezone.utc)
+    calendar_raw = Path(calendar_path).read_bytes()
     calendar = json.loads(calendar_raw)
     attendance.calendar_sessions(calendar, str(START), 20, now)
-    path = args.fetch or args.snapshot
-    if args.fetch:
-        if not path.resolve().is_relative_to((ROOT/'data/research').resolve()):
-            parser.error('Fetched raw data must remain inside ignored data/research/')
-        if path.exists():
-            parser.error('Snapshot exists; choose a new path')
-        snapshot = fetch(PaperClient(), now)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open('x') as stream:
-            import os
-            os.chmod(path, 0o600)
-            json.dump(snapshot, stream, allow_nan=False)
+    path, root = Path(path), Path(root)
     raw = path.read_bytes()
     snapshot = json.loads(raw)
-    directory = ROOT/'data/telemetry/paper_ai_v1'
-    cfg = json.loads((ROOT/'configs/paper_ai_v1.json').read_text())
+    directory = root/'data/telemetry/paper_ai_v1'
+    cfg = json.loads((root/'configs/paper_ai_v1.json').read_text())
     performance = load_performance(directory/'sessions.json', now.astimezone(NY).date(), directory/'state.json')
     exported = (directory/'sessions.json').read_bytes()
     if hashlib.sha256(exported).hexdigest() != performance['sha256']:
         raise ValueError('Accounting export changed during read; retry')
-    decisions = decision_audit.audit(directory, cfg)
-    operating = health.audit(directory)
+    decisions = decision_audit.audit(directory, cfg, now=now)
+    operating = health.audit(directory, now=now)
     state_raw = (directory/'state.json').read_bytes()
     executions = execution_counts(json.loads(state_raw), cfg['capital'], cfg['max_quote_age_seconds'])
-    rows = evaluate(snapshot, json.loads(exported)['sessions'], datetime.now(timezone.utc), calendar)
-    coverage = attendance.audit(directory, calendar, str(START))
+    rows = evaluate(snapshot, json.loads(exported)['sessions'], now, calendar)
+    coverage = attendance.audit(directory, calendar, str(START), now=now)
     coverage_by_day = {row['date']: row['status'] for row in coverage['sessions']}
     for row in rows:
         row['coverage'] = coverage_by_day[row['session_date']]
         row['ai_decisions'] = session_decisions(decisions, row['session_date'])
     verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported)
-    print(json.dumps({'version': 'scorecard_v1.3', 'as_of': iso(datetime.now(timezone.utc)),
+    return {'version': 'scorecard_v1.3', 'as_of': iso(now),
         'reference_source_sha256': hashlib.sha256(raw).hexdigest(),
         'calendar_source_sha256': hashlib.sha256(calendar_raw).hexdigest(),
         'attendance': coverage,
@@ -316,7 +299,39 @@ def main():
                   'Incomplete strategy coverage is retained; no monthly performance or trading edge is certified. '
                   'State/accounting/event hash consistency was checked; reads are not an atomic transaction. '
                   'Decision archive integrity and broker reconciliation remain separate. '
-                  'Raw retrospective bars are not model inputs.'}, indent=2, allow_nan=False))
+                  'Raw retrospective bars are not model inputs.'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--fetch', type=Path, help='Create an immutable private reference snapshot')
+    group.add_argument('--snapshot', type=Path, help='Read an existing reference snapshot')
+    parser.add_argument('--calendar', required=True, type=Path,
+                        help='Independent full twenty-session Alpaca calendar snapshot')
+    args = parser.parse_args()
+    now = datetime.now(timezone.utc)
+    path = args.fetch or args.snapshot
+    if args.fetch:
+        calendar_raw = args.calendar.read_bytes()
+        calendar = json.loads(calendar_raw)
+        attendance.calendar_sessions(calendar, str(START), 20, now)
+        if not path.resolve().is_relative_to((ROOT/'data/research').resolve()):
+            parser.error('Fetched raw data must remain inside ignored data/research/')
+        if path.exists():
+            parser.error('Snapshot exists; choose a new path')
+        snapshot = fetch(PaperClient(), now)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('x') as stream:
+            import os
+            os.chmod(path, 0o600)
+            json.dump(snapshot, stream, allow_nan=False)
+    # A fetch can finish after its request timestamp. Evaluate received bytes
+    # using the current clock, never the earlier request-start time.
+    report = build_report(path, args.calendar, ROOT)
+    if args.fetch and report['calendar_source_sha256'] != hashlib.sha256(calendar_raw).hexdigest():
+        raise ValueError('Calendar changed during fetch; retain snapshot and review')
+    print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == '__main__':

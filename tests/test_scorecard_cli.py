@@ -81,19 +81,21 @@ def load(*args, **kwargs):
 s.load_performance = load
 original_health = s.health.audit
 def health(*args, **kwargs):
-    value = original_health(*args, **kwargs, now=now)
+    kwargs.setdefault('now', now)
+    value = original_health(*args, **kwargs)
     if race == 'state_after_health': mutate('state')
     if race == 'events_after_health': mutate('events')
     return value
 s.health.audit = health
 original_attendance = s.attendance.audit
 def attendance(*args, **kwargs):
-    value = original_attendance(*args, **kwargs, now=now)
+    kwargs.setdefault('now', now)
+    value = original_attendance(*args, **kwargs)
     if race.endswith('_after_attendance'): mutate(race.split('_')[0])
     return value
 s.attendance.audit = attendance
 original_decisions = s.decision_audit.audit
-s.decision_audit.audit = lambda *args, **kwargs: original_decisions(*args, **kwargs, now=now)
+s.decision_audit.audit = lambda *args, **kwargs: original_decisions(*args, **dict({'now': now}, **kwargs))
 sys.argv = ['scorecard', '--snapshot', str(root/'reference.json'), '--calendar', str(root/'calendar.json')]
 s.main()
 '''
@@ -131,3 +133,43 @@ def test_cli_preserves_stable_losses_missing_dates_and_source_hashes(tmp_path):
     assert report['execution_state_sha256'] == report['attendance']['state_sha256']
     assert report['execution_state_sha256'] == report['paper_performance']['coverage']['state_sha256']
     assert before == {p: p.read_bytes() for p in before}
+
+
+def test_fetch_cli_evaluates_receipts_after_request_time(tmp_path):
+    write_fixture(tmp_path)
+    script = r'''
+import json,socket,sys
+from pathlib import Path
+from datetime import datetime,timedelta,timezone
+from cash_cow.paper import scorecard as s
+root=Path(sys.argv[1]);s.ROOT=root
+start=datetime(2026,12,3,8,tzinfo=timezone.utc)
+class Clock(datetime):
+    calls=0
+    @classmethod
+    def now(cls,tz=None):
+        value=start+timedelta(seconds=3*cls.calls);cls.calls+=1
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+s.datetime=Clock
+def forbidden(*a,**k):raise AssertionError('network forbidden')
+socket.socket.connect=forbidden
+socket.create_connection=forbidden
+s.PaperClient=lambda:object()
+def fetch(client,requested):
+    value=json.loads((root/'reference.json').read_bytes())
+    value['requested_at']=requested.isoformat()
+    value['sessions'][0]['received_at']=(requested+timedelta(seconds=1)).isoformat()
+    return value
+s.fetch=fetch
+sys.argv=['scorecard','--fetch',str(root/'data/research/new.json'),
+          '--calendar',str(root/'calendar.json')]
+s.main()
+'''
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['as_of'] == '2026-12-03T08:00:03+00:00'
+    assert len(report['sessions']) == 20
+    retained = json.loads((tmp_path/'data/research/new.json').read_bytes())
+    assert retained['sessions'][0]['received_at'] == '2026-12-03T08:00:01+00:00'
