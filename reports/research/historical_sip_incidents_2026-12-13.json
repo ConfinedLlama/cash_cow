@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "scope": "Retrospective dissemination context only. No trade-halt classification or data repair.",
+  "incidents": [
+    {
+      "id": "cta_20190812_intermittent_connectivity",
+      "kind": "intermittent_disruption",
+      "affected_data": ["trades", "quotes"],
+      "symbol_scope": "network_context_only",
+      "start": "2019-08-12T15:12:00-04:00",
+      "end_exclusive": null,
+      "bounds_precision": "reported_approximate",
+      "note": "CTS connectivity issues continued into after-hours. No continuous interval or exact restoration boundary is inferred.",
+      "source": {
+        "url": "https://www.ctaplan.com/api/notifications/public/summary/110000144324?systemId=7",
+        "page_url": "https://www.ctaplan.com/alerts#110000144324",
+        "published_at": "2019-08-13T21:47:48.363000+00:00",
+        "first_observed_at": "2026-12-13T08:06:35.118541+00:00",
+        "response_sha256": "be08234c77357bd662339ac43f21712613a5c656fd868226c22c08f00e54c66e"
+      }
+    },
+    {
+      "id": "cta_20210505_all_symbol_restart",
+      "kind": "reported_unavailability",
+      "affected_data": ["trades", "quotes"],
+      "symbol_scope": "all_cta_symbols",
+      "start": "2021-05-05T11:26:56-04:00",
+      "end_exclusive": "2021-05-05T11:32:21-04:00",
+      "bounds_precision": "reported_approximate",
+      "note": "CTS and CQS participant input and multicast dissemination were unavailable during the reported restart. Distinct from the earlier KJ-RMZZZZ line failure.",
+      "source": {
+        "url": "https://www.ctaplan.com/api/notifications/public/summary/110000353886?systemId=7",
+        "page_url": "https://www.ctaplan.com/alerts#110000353886",
+        "published_at": "2021-05-06T18:44:17+00:00",
+        "first_observed_at": "2026-12-13T08:06:34.258418+00:00",
+        "response_sha256": "1a0904a39c36ec99d480b3901f9d966d06d8b82bb86529eba42594e2050c39b9"
+      }
+    },
+    {
+      "id": "cta_20230605_software_rollback",
+      "kind": "reported_unavailability",
+      "affected_data": ["trades", "quotes"],
+      "symbol_scope": "all_cta_symbols",
+      "start": "2023-06-05T09:51:22-04:00",
+      "end_exclusive": "2023-06-05T09:56:39-04:00",
+      "bounds_precision": "reported_approximate",
+      "note": "CTS and CQS were unavailable for quote and trade processing during the reported software rollback.",
+      "source": {
+        "url": "https://www.ctaplan.com/api/notifications/public/summary/110000564636?systemId=7",
+        "page_url": "https://www.ctaplan.com/alerts#110000564636",
+        "published_at": "2023-06-06T02:21:23+00:00",
+        "first_observed_at": "2026-12-13T08:11:19.189324+00:00",
+        "response_sha256": "ed941ca3f71480a7af3c516cba26e4c4dba2595944989d4ca1af12aae85c9563"
+      }
+    }
+  ]
+}
