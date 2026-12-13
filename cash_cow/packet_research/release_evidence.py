@@ -56,7 +56,10 @@ def verify_release_evidence(records, manifest, directory, as_of):
         source, reviewed = sources.get(sha), reviews.get(record_hash)
         if source is None or reviewed is None or source['url'] != record['source_url']:
             raise ValueError('missing_or_mismatched_source_or_review')
-        if not timestamp(record['published_at']) <= timestamp(source['received_at']) <= reviewed <= timestamp(record['first_observed_at']):
+        # select_releases already checks publication <= vintage. A saved
+        # document cannot substantiate a correction published after receipt.
+        if not (timestamp(record['vintage_at']) <= timestamp(source['received_at'])
+                <= reviewed <= timestamp(record['first_observed_at'])):
             raise ValueError('backdated_source_review_or_observation')
         used_sources.add(sha);used_reviews.add(record_hash)
     if used_sources != set(sources) or used_reviews != set(reviews):

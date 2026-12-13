@@ -2,6 +2,8 @@
 from copy import deepcopy
 import hashlib
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -70,6 +72,30 @@ def test_stale_values_stay_excluded_even_with_valid_source(tmp_path):
     records, manifest = fixture(tmp_path)
     result = verify_release_evidence(records, manifest, tmp_path, '2026-11-18T09:00:00Z')
     assert result['eligible_values'] == 0 and result['excluded_stale'] == 1
+
+
+@pytest.mark.parametrize('vintage,expected', [
+    ('2026-11-11T03:00:00-05:00', 0),
+    ('2026-11-11T08:00:00.000001Z', 2),
+])
+def test_cli_correction_must_exist_when_its_document_was_saved(tmp_path, vintage, expected):
+    rows, manifest = fixture(tmp_path)
+    rows[0]['vintage_at'] = vintage
+    manifest['reviews'][0]['record_sha256'] = digest(rows[0])
+    records_path, manifest_path = tmp_path/'rows.json', tmp_path/'sources.json'
+    records_path.write_text(json.dumps(rows))
+    manifest_path.write_text(json.dumps(manifest))
+    result = subprocess.run([
+        sys.executable, '-m', 'cash_cow.packet_research.release_evidence',
+        '--records', str(records_path), '--manifest', str(manifest_path),
+        '--as-of', '2026-11-11T08:00:03Z',
+    ], text=True, capture_output=True, timeout=15)
+    assert result.returncode == expected and not result.stderr
+    report = json.loads(result.stdout)
+    if expected:
+        assert report == {'status': 'review_required', 'issues': ['invalid_release_evidence']}
+    else:
+        assert report['eligible_values'] == 1
 
 
 def test_concurrent_source_edit_is_detected(tmp_path, monkeypatch):

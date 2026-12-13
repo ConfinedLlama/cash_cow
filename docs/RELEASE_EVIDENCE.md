@@ -19,12 +19,13 @@ in Git. The manifest has exactly `schema: release_evidence_v1`, `sources` and
 do not call a browser/tool rendering original HTTP bytes. Each review contains
 the exact `record_sha256` (the selector's canonical JSON digest) and `reviewed_at`.
 
-Publication must precede source receipt, which must precede review, which must
-precede or equal the structured record's first observation. A later manual
-extraction cannot inherit the document's earlier publication time. Conflicting,
-unreviewed, unreferenced or changed sources/records fail. Sources cannot be
-symlinks or directory traversals, and each is bounded to five megabytes. The
-audit rechecks source hashes after reviewing all records and writes nothing.
+Publication, revision vintage, source receipt, review and the structured record's first observation must occur in that order.
+Equal instants are allowed, including across time zones.
+If a page was saved before a correction, reviewing that page later cannot substantiate the corrected figure.
+Preserve the original page and supply the later capture with its own receipt and review.
+Conflicting, unreviewed, unreferenced or changed sources and records fail.
+Sources cannot be symlinks or directory traversals, and each is bounded to five megabytes.
+The audit rechecks source hashes after reviewing all records and writes nothing.
 
 The command prints aggregate provenance and availability counts, not article
 text. Exit 2 means invalid evidence. Exit 0 may contain zero eligible values:
