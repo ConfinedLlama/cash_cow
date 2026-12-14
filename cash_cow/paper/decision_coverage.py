@@ -1,0 +1,238 @@
+"""Offline time partition of the closed pilot's logged decision evidence.
+
+Intervals describe event spacing and recorded actions, never trading eligibility,
+actual downtime, lost profitable trades or inferred HOLD decisions.
+"""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+
+from . import attendance, decision_audit, health, scorecard
+from .client import timestamp
+
+ROOT = Path(__file__).resolve().parents[2]
+REGIONS = ("after_monitoring_gap_action", "pre_action_event_silence", "pre_action_short_event_intervals")
+OUTSIDE = "outside_entry_check_window"
+WARMUP_SECONDS, SILENCE_SECONDS = 35 * 60, 120
+
+
+def sources(root, calendar):
+    directory = root / "data/telemetry/paper_ai_v1"
+    paths = [calendar, root / "configs/paper_ai_v1.json"]
+    paths.extend(
+        directory / name
+        for name in ("state.json", "events.jsonl", "ai_subscription_usage.json", "news/status.json")
+    )
+    paths.extend(sorted((directory / "ai_decisions").glob("*.json")))
+    hashes = {}
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError("symlink_evidence")
+        hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def partition(opened, closed, events, cutoff_minutes, flatten_minutes):
+    """Disjoint spans clipped to flat-account clock gates, with no price input."""
+    start = min(closed, opened + timedelta(seconds=WARMUP_SECONDS))
+    end = max(start, closed - timedelta(minutes=max(cutoff_minutes, flatten_minutes)))
+    times = sorted({at for at, _ in events if opened <= at <= closed})
+    markers = [
+        at
+        for at, event in events
+        if opened <= at < closed and health.diagnostic_labels(event)[0] == "monitoring_gap"
+    ]
+    marker = min(markers, default=None)
+    quiet = [
+        (a, b)
+        for a, b in zip([opened] + times, times + [closed])
+        if (b - a).total_seconds() > SILENCE_SECONDS
+    ]
+    edges = {start, end}
+    if marker is not None and start < marker < end:
+        edges.add(marker)
+    for a, b in quiet:
+        edges.update(point for point in (a, b) if start < point < end)
+    ordered = sorted(edges)
+    spans = []
+    for a, b in zip(ordered, ordered[1:]):
+        if marker is not None and a >= marker:
+            label = REGIONS[0]
+        elif any(left <= a and b <= right for left, right in quiet):
+            label = REGIONS[1]
+        else:
+            label = REGIONS[2]
+        if spans and spans[-1][2] == label:
+            spans[-1] = (spans[-1][0], b, label)
+        else:
+            spans.append((a, b, label))
+    return start, end, marker, spans
+
+
+def region_at(at, start, end, spans):
+    if not start <= at < end:
+        return OUTSIDE
+    # A boundary observation belongs to the following half-open span, even when
+    # that span is a long interval. This is not a claim the observation was absent.
+    return next(label for a, b, label in spans if a <= at < b)
+
+
+def audit(root, calendar_path, now=None):
+    root, calendar_path = Path(root), Path(calendar_path)
+    now = now or datetime.now(timezone.utc)
+    directory = root / "data/telemetry/paper_ai_v1"
+    before = sources(root, calendar_path)
+    calendar = json.loads(calendar_path.read_bytes())
+    cfg = json.loads((root / "configs/paper_ai_v1.json").read_bytes())
+    gates = [cfg["entry_cutoff_minutes_before_close"], cfg["flatten_minutes_before_close"]]
+    if (
+        cfg["version"] != "paper_ai_v1"
+        or cfg["mode"] != "paper"
+        or any(type(value) is not int or not 0 <= value <= 390 for value in gates)
+    ):
+        raise ValueError("invalid_clock_gates")
+    schedule = attendance.calendar_sessions(calendar, str(scorecard.START), 20, now)
+    if schedule[-1][0] != str(scorecard.END) or now < schedule[-1][2]:
+        raise ValueError("original_window_not_closed")
+    operating = health.audit(directory, now=now)
+    covered = attendance.audit(directory, calendar, str(scorecard.START), now=now)
+    decisions = decision_audit.audit(directory, cfg, now=now)
+    if (
+        decisions["errors"]
+        or decisions["status"] != "integrity_checks_passed"
+        or any(issue != "elapsed_sessions_require_review" for issue in covered["issues"])
+        or any(
+            operating["source_sha256"].get(name) != before[directory / name]
+            or covered["health_source_sha256"].get(name) != before[directory / name]
+            for name in ("state.json", "events.jsonl")
+        )
+    ):
+        raise ValueError("unverifiable_input_audits")
+    events = []
+    for line in (directory / "events.jsonl").read_bytes().splitlines():
+        event = json.loads(line)
+        events.append((timestamp(event["at"]), event))
+    if any(a[0] > b[0] for a, b in zip(events, events[1:])):
+        raise ValueError("nonmonotonic_events")
+    completed = []
+    for path in sorted((directory / "ai_decisions").glob("*.json")):
+        record = json.loads(path.read_bytes())
+        if record["status"] == "completed":
+            completed.append((record["context"]["session_date"], timestamp(record["received_at"])))
+    expected_days = {day for day, _, _ in schedule}
+    if not set(decisions["by_session"]) <= expected_days:
+        raise ValueError("decisions_outside_original_window")
+    attendance_by_day = {row["date"]: row["status"] for row in covered["sessions"]}
+    rows, total_seconds, total_polls, total_first, total_repeats, total_completed = (
+        [],
+        Counter(),
+        Counter(),
+        Counter(),
+        Counter(),
+        Counter(),
+    )
+    first_events = {}
+    for _, event in events:
+        if event["kind"] == "ai_proposal":
+            first_events.setdefault(event["decision_id"], event)
+    for day, opened, closed in schedule:
+        selected = [(at, event) for at, event in events if opened <= at < closed]
+        start, end, marker, spans = partition(opened, closed, selected, *gates)
+        durations = Counter({name: 0.0 for name in REGIONS})
+        for a, b, label in spans:
+            durations[label] += (b - a).total_seconds()
+        polls, first, repeated, available = (
+            Counter({name: 0 for name in (*REGIONS, OUTSIDE)}) for _ in range(4)
+        )
+        for at, event in selected:
+            if event["kind"] != "ai_proposal":
+                continue
+            region = region_at(at, start, end, spans)
+            polls[region] += 1
+            key = event["decision_id"]
+            if event is first_events[key]:
+                first[region] += 1
+            else:
+                repeated[region] += 1
+        for decision_day, received in completed:
+            if decision_day == day:
+                available[region_at(received, start, end, spans)] += 1
+        rows.append(
+            {
+                "session_date": day,
+                "attendance": attendance_by_day[day],
+                "shortened_session": (closed - opened).total_seconds() != 390 * 60,
+                "window_start": start.isoformat(),
+                "window_end": end.isoformat(),
+                "window_seconds": (end - start).total_seconds(),
+                "first_monitoring_gap_action": marker.isoformat() if marker else None,
+                "seconds_by_region": dict(durations),
+                "proposal_poll_events_by_region": dict(polls),
+                "first_consumption_events_by_region": dict(first),
+                "repeated_proposal_polls_by_region": dict(repeated),
+                "unique_completed_decisions_by_receipt_region": dict(available),
+            }
+        )
+        for total, values in (
+            (total_seconds, durations),
+            (total_polls, polls),
+            (total_first, first),
+            (total_repeats, repeated),
+            (total_completed, available),
+        ):
+            total.update(values)
+    # Reconcile all decision events, including those outside regular sessions.
+    session_polls = sum(total_polls.values())
+    outside_regular = decisions["proposal_events"] - session_polls
+    outside_first = decisions["unique_decisions_referenced"] - sum(total_first.values())
+    outside_repeated = decisions["repeated_proposal_events"] - sum(total_repeats.values())
+    if (
+        min(outside_regular, outside_first, outside_repeated) < 0
+        or outside_first + outside_repeated != outside_regular
+        or sum(total_completed.values()) != decisions["decision_statuses"].get("completed", 0)
+    ):
+        raise ValueError("decision_denominator_mismatch")
+    if sources(root, calendar_path) != before:
+        raise ValueError("changed_evidence")
+    return {
+        "status": "logged_time_partition_complete",
+        "as_of": now.isoformat(),
+        "sessions": rows,
+        "scheduled_sessions": 20,
+        "attendance": covered["counts"],
+        "window_seconds": sum(row["window_seconds"] for row in rows),
+        "seconds_by_region": dict(total_seconds),
+        "proposal_poll_events_by_region": dict(total_polls),
+        "first_consumption_events_by_region": dict(total_first),
+        "repeated_proposal_polls_by_region": dict(total_repeats),
+        "unique_completed_decisions_by_receipt_region": dict(total_completed),
+        "proposal_polls_outside_regular_sessions": outside_regular,
+        "first_consumptions_outside_regular_sessions": outside_first,
+        "repeated_polls_outside_regular_sessions": outside_repeated,
+        "decision_manifest_sha256": decisions["manifest_sha256"],
+        "state_sha256": before[directory / "state.json"],
+        "events_sha256": before[directory / "events.jsonl"],
+        "calendar_sha256": before[calendar_path],
+        "configuration_sha256": hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(),
+        "limits": "The 35-minute warmup and configured entry/flatten cutoffs define a hypothetical flat-account clock window, not verified trading eligibility. Shortened sessions remain visible although the frozen rule blocks new entries. Event silence exceeds 120 seconds and is not measured downtime. Time after a logged monitoring-gap action is an observation-based partition, not a causal attribution. Other blockers and absent data may coexist. No absent proposal is treated as HOLD. Completed decisions are counted at saved receipt times, separately from repeated consumption events. No prices, returns, model calls or broker calls. Sequential reads are not atomic.",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--calendar", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        result = audit(ROOT, args.calendar)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError):
+        result = {"status": "review_required", "issues": ["invalid_or_changed_partition_evidence"]}
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 2 if result.get("issues") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
