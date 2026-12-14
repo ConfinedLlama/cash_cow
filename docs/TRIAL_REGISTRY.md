@@ -1,5 +1,11 @@
 # Research trial registry
 
+## news_selection_v1 - registered December 14, 2026
+
+The [offline input diagnostic](NEWS_SELECTION_V1.md) fixes a receipt-aware tie rule and a traversal and delay comparison before archive replay.
+It uses the previously studied 44 packets and retains every gap.
+It tests ordering reproducibility and timing sensitivity only, with no market prices, performance selection, execution or model calls.
+
 ## packet_context_v3 — registered November 12, 2026; offline only
 
 [Protocol](PACKET_CONTEXT_V3.md) adds independently recorded response receipts
