@@ -117,6 +117,59 @@ def test_inline_markup_entities_bom_and_whitespace_are_normalized():
     assert validate_schedule_evidence(roster, pages, AS_OF)['verified_units'] == 8
 
 
+@pytest.mark.parametrize('case', ['table', 'ancestor', 'clock', 'timezone', 'heading',
+                                  'row', 'cell', 'false_value', 'until_found'])
+def test_hidden_required_evidence_cannot_validate_a_roster(tmp_path, case):
+    roster, pages = fixture()
+    raw = pages['2026-02']
+    if case in ('table', 'false_value', 'until_found'):
+        value = {'table': b'hidden', 'false_value': b'hidden="false"',
+                 'until_found': b'hidden="until-found"'}[case]
+        raw = raw.replace(b'<table class="release-list">',
+                          b'<table ' + value + b' class="release-list">')
+    elif case == 'ancestor':
+        raw = raw.replace(b'<table class="release-list">', b'<div hidden><table class="release-list">')
+        raw = raw.replace(b'</tbody></table>', b'</tbody></table></div>')
+    elif case == 'clock':
+        raw = raw.replace(b'08:30 AM', b'<span hidden>08:30 AM</span>')
+    elif case == 'timezone':
+        raw = raw.replace(b'<p>NOTE:', b'<p hidden>NOTE:')
+    elif case == 'heading':
+        raw = raw.replace(b'<h1>', b'<h1 hidden>')
+    elif case == 'row':
+        raw = raw.replace(b'<tbody><tr>', b'<tbody><tr hidden>')
+        raw = raw.replace(b'<tr><td class="date-cell"><span>Friday,',
+                          b'<tr hidden><td class="date-cell"><span>Friday,')
+    else:
+        raw = raw.replace(b'<td>08:30 AM</td>', b'<td hidden>08:30 AM</td>')
+    pages['2026-02'] = raw + b'<!-- PRIVATE_MARKER -->'
+    rehash(roster, pages)
+    assert_rejected(run_cli(files(tmp_path, roster, pages)))
+
+
+def test_hidden_alternatives_do_not_conflict_with_visible_evidence(tmp_path):
+    roster, pages = fixture()
+    hidden = (b'<div hidden><div><div>Nested hidden navigation</div></div>'
+              b'<h1>January 2026</h1><p>All times on calendar are Pacific Time.</p>'
+              b'<table><tr><th>Date</th><th>Time</th><th>Release</th></tr></table></div>')
+    pages['2026-02'] = pages['2026-02'].replace(b'<body>', b'<body>' + hidden)
+    rehash(roster, pages)
+    result = run_cli(files(tmp_path, roster, pages))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['verified_units'] == 8
+
+
+def test_hidden_void_elements_do_not_suppress_following_schedule(tmp_path):
+    roster, pages = fixture()
+    voids = 'area base br col embed hr img input link meta param source track wbr'.split()
+    markup = ''.join(f'<{tag} hidden>' for tag in voids).encode()
+    pages['2026-02'] = pages['2026-02'].replace(b'<body>', b'<body>' + markup)
+    rehash(roster, pages)
+    result = run_cli(files(tmp_path, roster, pages))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['verified_units'] == 8
+
+
 def test_planner_accepts_assertions_but_schedule_cli_rejects_wrong_clock(tmp_path):
     roster, pages = fixture()
     roster['units'][0]['scheduled_at'] = '2026-02-06T14:30:00+00:00'

@@ -15,6 +15,7 @@ from .history import digest
 from .release_plan import FAMILIES, NY, month_number, validate_roster
 
 MAX_BYTES = 5_000_000
+VOID_ELEMENTS = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
 NAMES = {'cpi': 'Consumer Price Index', 'empsit': 'Employment Situation',
          'ppi': 'Producer Price Index', 'realer': 'Real Earnings'}
 MONTHS = ('January February March April May June July August September October November December').split()
@@ -52,10 +53,13 @@ class _ListPage(HTMLParser):
             if tag == self.ignored[-1]:
                 self.ignored.append(tag)
             return
-        if tag in ('head', 'script', 'style', 'template', 'noscript'):
-            self.ignored.append(tag)
-            return
         keys = [key for key, _ in attrs]
+        if tag in ('head', 'script', 'style', 'template', 'noscript') or 'hidden' in keys:
+            # Treat every hidden attribute state conservatively as unavailable static evidence.
+            # Void elements have no end tag and must not hide following siblings.
+            if tag not in VOID_ELEMENTS:
+                self.ignored.append(tag)
+            return
         if tag in ('table', 'tr', 'td', 'th', 'h1') and len(keys) != len(set(keys)):
             raise ValueError('ambiguous_attributes')
         if tag == 'table':
