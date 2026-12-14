@@ -60,6 +60,12 @@ Annotations preserve the original slots and denominator and do not authorize rep
 ## What the result means
 
 Each route has 64 planned attempts and an eight-unit availability denominator at +60, +300, +900, +3600, +86400 and +172800 seconds.
+Output schema `release_availability_v1.1` calls the previous record count `recorded_slots`.
+The corrected `attempted` counts records that indicate a transport attempt, including timeouts and HTTP 429 responses.
+An `access_restricted` skip is recorded without calling the transport, even when bad timing wins the outcome classification.
+For each route, `attempted + restricted_skips + unrecorded_slots = 64`.
+An unrecorded slot may include an interrupted request, so the report cannot prove how many requests reached the server.
+The original receipt schema and availability denominators remain unchanged.
 A response finishing at +61 seconds misses the +60-second endpoint and can qualify at +300 seconds.
 Completion is never replaced with the request start or planned slot time.
 The report includes every unit, correlated release-time clusters, route disagreements and schedule-change annotations.

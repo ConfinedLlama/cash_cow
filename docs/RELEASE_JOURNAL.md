@@ -23,7 +23,8 @@ It checks the clock again after writing the claim, so storage delays can also ca
 If the start is outside the allowed ten seconds, the writer records the observed miss without calling the transport.
 A caller that already knows access is restricted must supply `restricted=True`.
 This records the restriction without sending a request.
-The downstream evaluator counts such a record among attempted slots, so subtract restricted skips before interpreting that field as transport calls.
+The availability evaluator counts these slots as recorded restrictions and excludes them from attempted requests.
+An HTTP 429 returned by a transport still counts as an attempted request.
 
 The injected transport must enforce a ten-second total timeout, a 5,000,000-byte decoded limit and no redirect following or retries.
 It returns a status, original request URL and decoded bytes.

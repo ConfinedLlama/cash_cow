@@ -78,7 +78,9 @@ def test_errors_delays_and_clock_discontinuity_do_not_count(tmp_path, kwargs, re
     receipt = collect(tmp_path, calls=calls, **kwargs)
     assert len(calls) == (0 if kwargs.get('restricted') else 1)
     assert 'PRIVATE' not in json.dumps(receipt)
-    assert results(tmp_path)[0]['outcomes'] == {'missing': 63, reason: 1}
+    route, _ = results(tmp_path)
+    assert route['attempted'] == len(calls)
+    assert route['outcomes'] == {'missing': 63, reason: 1}
     with pytest.raises(ValueError, match='already_reserved'):
         collect(tmp_path, calls=calls)
     assert len(calls) <= 1

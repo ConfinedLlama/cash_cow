@@ -52,6 +52,7 @@ def evaluate(roster, receipts, directory, as_of):
             raise ValueError('invalid_schedule_change')
         changes[key] = {'observed_at': change['observed_at'], 'kind': change['kind']}
     records, verified_bodies, body_identities = {}, {}, {}
+    restricted = Counter()
     valid = {(unit_id, route): [] for unit_id in releases for route in ROUTES}
     for record in receipts['records']:
         fields(record, 'attempt_id started_at completed_at monotonic_seconds outcome http_status received_url body_size body_sha256 identity_review')
@@ -92,6 +93,10 @@ def evaluate(roster, receipts, directory, as_of):
                 raise ValueError('conflicting_body_identity')
             body_identities[body_hash] = identity
         unit, release = releases[attempt['unit_id']]
+        # Access rules can prevent transport entirely, even if the slot also
+        # failed a higher-priority timing check. Count skips independently.
+        if outcome == 'access_restricted':
+            restricted[attempt['route']] += 1
         wall = (completed-started).total_seconds()
         start_delay = (started-timestamp(attempt['scheduled_at'])).total_seconds()
         if not 0 <= start_delay <= 10:
@@ -128,7 +133,10 @@ def evaluate(roster, receipts, directory, as_of):
             observed = sum(any((completed-release).total_seconds() <= deadline for completed, _ in valid[(unit_id, route)])
                            for unit_id, (_, release) in releases.items())
             availability[str(deadline)] = {'available': observed, 'denominator': 8}
-        by_route[route] = {'planned': 64, 'attempted': 64-counts['missing'], 'outcomes': dict(counts),
+        recorded = 64-counts['missing']
+        by_route[route] = {'planned': 64, 'recorded_slots': recorded,
+                           'attempted': recorded-restricted[route], 'restricted_skips': restricted[route],
+                           'unrecorded_slots': counts['missing'], 'outcomes': dict(counts),
                            'availability_by_deadline_seconds': availability}
     for unit_id, (unit, release) in releases.items():
         row = {'unit_id': unit_id, 'scheduled_at': release.isoformat(), 'schedule_change': changes.get(unit_id)}
@@ -143,7 +151,7 @@ def evaluate(roster, receipts, directory, as_of):
             if (row['archive']['first_matching_delay_seconds'] is not None and row['archive']['first_matching_delay_seconds'] <= deadline)
             != (row['rolling']['first_matching_delay_seconds'] is not None and row['rolling']['first_matching_delay_seconds'] <= deadline)]
         units.append(row)
-    return {'status': 'availability_accounted', 'schema': 'release_availability_v1', 'as_of': as_of,
+    return {'status': 'availability_accounted', 'schema': 'release_availability_v1.1', 'as_of': as_of,
             'roster_sha256': plan['roster_sha256'], 'protocol_sha256': plan['protocol_sha256'],
             'code_sha256': plan['code_sha256'], 'planned_attempts': 128,
             'release_time_clusters': plan['release_time_clusters'], 'routes': by_route, 'units': units,

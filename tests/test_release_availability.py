@@ -74,6 +74,35 @@ def test_cli_missing_attempts_remain_in_fixed_denominator(tmp_path):
     assert all(u['archive']['first_matching_delay_seconds'] is None for u in report['units'])
 
 
+def test_cli_distinguishes_restrictions_from_transport_and_unknown_slots(tmp_path):
+    roster, receipts = fixture(tmp_path)
+    early = receipt(tmp_path, roster, 'cpi_2026-01:archive:0')
+    early['started_at'] = (timestamp(early['started_at'])-timedelta(seconds=1)).isoformat()
+    skipped = receipt(tmp_path, roster, 'cpi_2026-01:archive:60')
+    timeout = receipt(tmp_path, roster, 'cpi_2026-01:archive:300')
+    for row in (early, skipped, timeout):
+        row.update(outcome='timeout' if row is timeout else 'access_restricted',
+                   http_status=None, received_url=None, body_size=0, body_sha256=None, identity_review=None)
+    limited = receipt(tmp_path, roster, 'cpi_2026-01:archive:900')
+    limited.update(http_status=429, identity_review=None)
+    receipts['records'] = [early, skipped, timeout, limited]
+    result = cli(tmp_path, roster, receipts)
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary['schema'] == 'release_availability_v1.1'
+    route = summary['routes']['archive']
+    assert route['recorded_slots'] == 4
+    assert route['attempted'] == route['restricted_skips'] == 2
+    assert route['unrecorded_slots'] == 60
+    assert route['outcomes'] == {'missing': 60, 'missed_slot_started_early_or_late': 1,
+                                 'access_restricted': 1, 'timeout': 1, 'http_error': 1}
+    assert summary['routes']['rolling']['restricted_skips'] == 0
+    for r in summary['routes'].values():
+        assert r['attempted']+r['restricted_skips']+r['unrecorded_slots'] == r['planned']
+        assert all(v == {'available': 0, 'denominator': 8}
+                   for v in r['availability_by_deadline_seconds'].values())
+
+
 def test_cli_uses_completion_deadlines_and_preserves_changes_and_clusters(tmp_path):
     roster, receipts=fixture(tmp_path)
     receipts['records']=[receipt(tmp_path,roster,'cpi_2026-01:archive:60'),
