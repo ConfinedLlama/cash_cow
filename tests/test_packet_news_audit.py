@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from cash_cow.paper import packet_news_audit as module
+from cash_cow.paper.news_audit import audit_news
 
 NOW = datetime(2024, 5, 6, 14, tzinfo=timezone.utc)
 
@@ -107,3 +108,39 @@ def test_archive_digest_and_concurrent_membership_are_checked(tmp_path, monkeypa
         module.audit(tmp_path)
     next((tmp_path/'news').glob('*.json')).write_text('private corrupt data')
     assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
+
+
+@pytest.mark.parametrize('case', ['observed', 'nested', 'packet', 'symlink', 'oversize', 'nan'])
+def test_ambiguous_or_unsafe_records_cannot_pass_an_offline_audit(tmp_path, case):
+    packet(tmp_path, [story(tmp_path, 1)])
+    folder = tmp_path/'news'
+    path = next(folder.glob('*.json'))
+    if case == 'packet':
+        path = tmp_path/'ai_decisions'/'fixture.json'
+        path.write_text('{"context": {},' + path.read_text()[1:])
+    elif case == 'nested':
+        path.write_text(path.read_text().replace('{"id":', '{"id": "private", "id":'))
+    elif case == 'observed':
+        path.write_text('{"first_observed_at":"2099-01-01T00:00:00Z",' + path.read_text()[1:])
+    elif case == 'symlink':
+        external = tmp_path/'external'
+        path.rename(external)
+        path.symlink_to(external)
+    elif case == 'oversize':
+        path.write_text(path.read_text()+' '*1_000_000)
+    else:
+        path.write_text('{"extra":NaN,' + path.read_text()[1:])
+    before = path.read_bytes()
+    assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
+    if case != 'packet':
+        summary = audit_news(folder, NOW)
+        assert summary['errors']['unreadable_or_invalid_record'] == 1
+        assert summary['valid_revisions'] == 0 and 'private' not in json.dumps(summary)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('identity', [True, [], '   '])
+def test_ambiguous_article_identifiers_are_rejected_by_both_readers(tmp_path, identity):
+    packet(tmp_path, [story(tmp_path, identity)])
+    assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
+    assert audit_news(tmp_path/'news', NOW)['errors']['missing_article_id'] == 1

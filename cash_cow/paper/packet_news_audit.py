@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from .client import iso, timestamp
+from .news_evidence import decode, read, valid_id
 
 
 def files(directory):
@@ -20,16 +21,6 @@ def files(directory):
                 yield path
 
 
-def read(path):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError('invalid_source')
-    with path.open('rb') as stream:
-        raw = stream.read(1_000_001)
-    if len(raw) > 1_000_000:
-        raise ValueError('oversized_source')
-    return raw
-
-
 def revision(path, record, now):
     meta = record['metadata']
     sha = hashlib.sha256(json.dumps(meta, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -37,7 +28,7 @@ def revision(path, record, now):
         raise ValueError('invalid_revision')
     published, updated = timestamp(meta['created_at']), timestamp(meta['updated_at'])
     observed = timestamp(record['first_observed_at'])
-    if not published <= updated <= observed <= now or type(meta['id']) not in (str, int):
+    if not published <= updated <= observed <= now or not valid_id(meta['id']):
         raise ValueError('invalid_news_history')
     # Match the projection in the frozen advisor, including its display limits.
     item = dict(id=str(meta['id']), headline=str(meta.get('headline', ''))[:350],
@@ -111,7 +102,7 @@ def audit(directory, now=None):
     for path in files(directory):
         raw = read(path)
         hashes[path] = hashlib.sha256(raw).hexdigest()
-        record = json.loads(raw)
+        record = decode(raw)
         if path.parent.name == 'news':
             revisions.append(revision(path, record, now))
         else:

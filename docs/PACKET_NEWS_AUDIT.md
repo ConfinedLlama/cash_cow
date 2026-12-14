@@ -4,6 +4,11 @@ Run `.venv/bin/python -m cash_cow.paper.packet_news_audit --directory data/telem
 This read-only check joins the headlines presented to the advisor with their saved revisions.
 Use the decision audit separately for response validity, slot identities, subscription attempts and journal reconciliation.
 
+Both offline news audits reject duplicate JSON keys at any level, including conflicting observation times.
+A digest calculated after a parser silently discarded one timestamp cannot establish which one was intended.
+The readers reject direct symlinks, files above one million bytes, nonstandard numeric constants and article identifiers other than integers or nonblank strings.
+These checks leave the original collector, selector and saved packets unchanged.
+
 The checker verifies the metadata digest and file name, then reconstructs each packet's four-hour publication window.
 It excludes revisions observed after the packet cutoff before choosing the most recently observed revision per article.
 It compares the exact projected content, including the frozen truncation lengths, and checks that the selected items occupy the eight newest eligible observation ranks or all ranks if fewer exist.

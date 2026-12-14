@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from .client import timestamp
+from .news_evidence import decode, read, valid_id
 
 
 def audit_news(directory, as_of=None):
@@ -23,22 +24,23 @@ def audit_news(directory, as_of=None):
     observed_times, delays, manifest = [], [], []
     excluded, inspected = 0, 0
     directory = Path(directory)
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         errors['missing_archive'] += 1
-    for path in sorted(directory.glob('*.json')):
+    paths = [] if errors else sorted(directory.glob('*.json'))
+    for path in paths:
         if path.name == 'status.json':
             continue
         inspected += 1
         try:
-            raw = path.read_bytes()
+            raw = read(path)
             manifest.append((path.name, hashlib.sha256(raw).hexdigest()))
-            record = json.loads(raw)
+            record = decode(raw)
             observed = timestamp(record['first_observed_at'])
             if observed > as_of:
                 excluded += 1
                 continue
             metadata = record['metadata']
-            digest = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+            digest = hashlib.sha256(json.dumps(metadata, sort_keys=True, allow_nan=False).encode()).hexdigest()
             if record['sha256'] != digest or path.stem != digest:
                 errors['revision_hash_mismatch'] += 1
                 continue
@@ -47,14 +49,14 @@ def audit_news(directory, as_of=None):
             if published > observed or updated > observed or updated < published:
                 errors['invalid_causal_timestamps'] += 1
                 continue
-            if metadata.get('id') is None:
+            if not valid_id(metadata.get('id')):
                 errors['missing_article_id'] += 1
                 continue
             revisions[str(metadata['id'])] += 1
             days[observed.astimezone(timezone.utc).date().isoformat()] += 1
             observed_times.append(observed)
             delays.append((observed-updated).total_seconds())
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
             errors['unreadable_or_invalid_record'] += 1
     if not observed_times:
         errors['no_valid_observations_at_cutoff'] += 1
