@@ -155,6 +155,24 @@ Schedule behavior reference: [official scheduled-task documentation](https://lea
 
 ## Calendar-aware paper report
 
+For routine reporting on the closed pilot, use the verified original comparison table.
+
+```sh
+.venv/bin/python -B -m cash_cow.daily_report --closed-trial-calendar .local/daily/2026-12-03-evidence/calendar.json
+```
+
+This option uses the current Singapore date and the original paper files, configuration, decision archive and reference snapshot.
+It excludes alternate observations, state and calendar options.
+The [closeout audit](CLOSEOUT_AUDIT.md) must match the pinned artifact before the draft can be written.
+The reporter also matches the calendar, accounting and state digests and joins each elapsed date to its recorded attendance and accounting availability.
+The table retains losses and unavailable returns, separates completed decisions from repeat polls and compares daily paper returns to cash and the independent-day SPY reference after modeled costs.
+Reference comparisons cannot substitute for absent accounting or establish performance on missing dates.
+Recheck broker reconciliation and service health separately.
+If evidence has changed, investigate the differences before reporting and preserve the original artifact.
+The draft still requires review and completion.
+
+### Calendar-only reporting without the fixed comparison
+
 For the frozen `paper_ai_v1` trial, add `--trial-calendar PATH` alongside `--observations` and `--coverage-state`.
 Use the independently fetched full twenty-session calendar described in `AI_PAPER_TRIAL.md` and the current Singapore report date.
 The reporter runs the read-only attendance audit and binds its state hash to the accounting coverage snapshot.

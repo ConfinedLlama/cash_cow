@@ -207,6 +207,64 @@ def load_trial_coverage(calendar_path, state_path, performance, now=None):
             'missing_accounting_dates': sorted(elapsed-exported)}
 
 
+def closed_trial_inputs(root: Path, calendar: Path, now: datetime) -> tuple[dict, dict]:
+    """Join only the verified original snapshot, without accepting arbitrary scorecard JSON."""
+    from .paper import closeout_audit
+
+    directory = root / "data/telemetry/paper_ai_v1"
+    state = directory / "state.json"
+    performance = load_performance(directory / "sessions.json", now.astimezone(SGT).date(), state)
+    trial = load_trial_coverage(calendar, state, performance, now)
+    raw = (root / closeout_audit.CLOSEOUT).read_bytes()
+    pin = hashlib.sha256(raw).hexdigest()
+    if pin != closeout_audit.CLOSEOUT_SHA256:
+        raise ValueError("Changed closeout")
+    retained = json.loads(raw)
+    source = retained["provenance"]
+    audited = closeout_audit.audit(root, calendar, now=now)
+    if (audited["status"] != "closed_trial_unchanged" or audited["issues"]
+            or pin != audited["retained_closeout_sha256"]
+            or trial["calendar_sha256"] != source["calendar_sha256"]
+            or performance["sha256"] != source["accounting_sha256"]
+            or performance["coverage"]["state_sha256"] != source["state_sha256"]):
+        raise ValueError("Unverified closed trial")
+    if trial["pending_sessions"] or len(trial["sessions"]) != len(retained["sessions"]):
+        raise ValueError("Unexpected trial calendar")
+    for item, row in zip(trial["sessions"], retained["sessions"], strict=True):
+        present = row["paper_accounting_return"] is not None
+        if (item["date"] != row["session_date"] or item["status"] != row["coverage"]
+                or (item["accounting_export"] == "present") != present):
+            raise ValueError("Inconsistent trial row")
+    trial["closed"] = retained
+    return performance, trial
+
+
+def closed_trial_table(retained: dict) -> list[str]:
+    """Publish only aggregate session evidence. Never copy raw quote or decision content."""
+    def percent(value):
+        return "unavailable" if value is None else f"{value:.3%}"
+
+    lines = ["| Trial session | Attendance | Accounting export | Completed decisions | Paper return | Cash | SPY after costs |",
+             "|---|---|---|---:|---:|---:|---:|"]
+    for row in retained["sessions"]:
+        paper = row["paper_accounting_return"]
+        flag = "present" if paper is not None else "unavailable"
+        completed = row["ai_decisions"]["record_statuses"]["completed"]
+        lines.append(f"| {row['session_date']} | {row['coverage']} | {flag} | {completed} "
+                     f"| {percent(paper)} | {percent(row['cash_reference_return'])} "
+                     f"| {percent(row['spy_reference']['return'])} |")
+    decisions = retained["decisions"]
+    executions = retained["executions"]
+    lines += ["", f"The closed trial recorded {decisions['unique_completed']} completed decisions and "
+              f"{decisions['proposal_events']} proposal checks, including {decisions['repeated_events']} repeats.",
+              f"The ledger contains {executions['durable_intents']} intents, "
+              f"{executions['broker_responses']} acknowledgments and {executions['orders_with_fills']} filled orders.",
+              "Cash assumes zero interest and the hypothetical SPY comparison resets daily after each independent test.",
+              "Missing observations remain unavailable and full-month performance is unverified.",
+              f"The original SPY reference has SHA-256 `{retained['provenance']['reference_sha256']}`."]
+    return lines
+
+
 def render_report(root: Path, day: date, performance: dict | None = None, trial: dict | None = None) -> str:
     commits = commits_for_day(root, day)
     lines = [f"# Daily report - {day.isoformat()} (Asia/Singapore)", "",
@@ -222,9 +280,12 @@ def render_report(root: Path, day: date, performance: dict | None = None, trial:
               "", "## Performance evidence", ""]
     if trial is not None:
         lines += [f"Frozen trial: {trial['elapsed_sessions']} elapsed of {trial['planned_sessions']} scheduled sessions.",
-                  f"Calendar audit as of: `{trial['as_of']}`; source SHA-256: `{trial['calendar_sha256']}`.", "",
-                  "| Trial session | Attendance | Accounting export |", "|---|---|---|"]
-        lines += [f"| {r['date']} | {r['status']} | {r['accounting_export']} |" for r in trial['sessions']]
+                  f"The calendar audit ran at `{trial['as_of']}` with source SHA-256 `{trial['calendar_sha256']}`.", ""]
+        if "closed" in trial:
+            lines += closed_trial_table(trial["closed"])
+        else:
+            lines += ["| Trial session | Attendance | Accounting export |", "|---|---|---|"]
+            lines += [f"| {r['date']} | {r['status']} | {r['accounting_export']} |" for r in trial['sessions']]
         missing = ', '.join(trial['missing_accounting_dates']) or 'none'
         lines += ["", f"Elapsed sessions without an accounting close: {missing}.",
                   "Missing accounting returns are unavailable, never assumed zero.",
@@ -258,9 +319,10 @@ def render_report(root: Path, day: date, performance: dict | None = None, trial:
                   "Accounting returns retain incomplete days and losses.",
                   "They are not evidence of complete strategy evaluation.", ""]
         if coverage and coverage['state_sha256']:
-            lines += [f"Coverage state SHA-256: `{coverage['state_sha256']}`.", "",
-                      "| Session | Local coverage |", "|---|---|"]
-            lines += [f"| {r['session_date']} | {r['coverage']} |" for r in coverage['sessions']]
+            lines.append(f"Coverage state SHA-256: `{coverage['state_sha256']}`.")
+            if trial is None or "closed" not in trial:
+                lines += ["", "| Session | Local coverage |", "|---|---|"]
+                lines += [f"| {r['session_date']} | {r['coverage']} |" for r in coverage['sessions']]
         else:
             lines.append("Coverage state not supplied: every observed session is **unverified**.")
         lines += ["", "No local block recorded is not verified complete attendance.",
@@ -284,6 +346,8 @@ def main():
     parser.add_argument("--observations", type=Path, help="Private reconciled paper/live session JSON")
     parser.add_argument("--coverage-state", type=Path, help="Private matching state.json for paper cost-stress observations")
     parser.add_argument('--trial-calendar', type=Path, help='Independent calendar for the frozen paper_ai_v1 twenty-session trial')
+    parser.add_argument('--closed-trial-calendar', type=Path,
+                        help='Reverify the December 3 closeout with this calendar and include daily benchmarks')
     args = parser.parse_args()
     if args.date > datetime.now(SGT).date():
         parser.error("Cannot generate future daily reports")
@@ -291,8 +355,17 @@ def main():
         parser.error('--coverage-state requires --observations')
     if args.trial_calendar and (not args.coverage_state or args.date != datetime.now(SGT).date()):
         parser.error('--trial-calendar requires --coverage-state and the current Singapore report date')
-    performance = load_performance(args.observations, args.date, args.coverage_state) if args.observations else None
-    trial = load_trial_coverage(args.trial_calendar, args.coverage_state, performance) if args.trial_calendar else None
+    if args.closed_trial_calendar:
+        now = datetime.now(SGT)
+        if args.observations or args.coverage_state or args.trial_calendar or args.date != now.date():
+            parser.error('--closed-trial-calendar uses only the original trial inputs and current Singapore date')
+        try:
+            performance, trial = closed_trial_inputs(ROOT, args.closed_trial_calendar, now)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+            parser.error('Closed trial verification failed. No report was written.')
+    else:
+        performance = load_performance(args.observations, args.date, args.coverage_state) if args.observations else None
+        trial = load_trial_coverage(args.trial_calendar, args.coverage_state, performance) if args.trial_calendar else None
     report = render_report(ROOT, args.date, performance, trial)
     target = ROOT / "reports/daily" / f"{args.date.isoformat()}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
