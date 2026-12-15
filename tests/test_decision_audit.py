@@ -263,3 +263,65 @@ def test_usage_future_day_is_measured_in_new_york_not_utc(tmp_path):
     assert result['errors'] == {'future_usage_date': 1}
     assert result['diagnostic_attempts'] == 1
     assert result['subscription_attempts']['2026-11-06'] == {'failed': 1}
+
+
+def add_slot(directory, existing, bar, quantity, status):
+    """Add a second filename and matching ledger entry, as the frozen writer would."""
+    folder = directory / 'ai_decisions'
+    record = json.loads((folder / f'{existing}.json').read_bytes())
+    record['context']['features']['bar'] = bar
+    record['context']['position_qty'] = quantity
+    record['status'] = status
+    if status != 'completed':
+        del record['received_at'], record['proposal']
+    slot = hashlib.sha256(f"paper_ai_v1:{bar}:{quantity}".encode()).hexdigest()[:24]
+    assert slot != existing
+    write(folder / f'{slot}.json', record)
+    ledger = directory / 'ai_subscription_usage.json'
+    attempts = json.loads(ledger.read_bytes())
+    attempts['2026-11-05'][slot] = {'status': status}
+    write(ledger, attempts)
+
+
+@pytest.mark.parametrize('bar,quantity,status', [
+    ('2026-11-05T10:54:00-05:00', 0.0, 'completed'),
+    ('2026-11-05T15:54:00Z', 0, 'failed'),
+    ('2026-11-05T15:54:00Z', -0.0, 'pending'),
+])
+def test_cli_detects_repeated_bar_and_position_across_encodings(tmp_path, bar, quantity, status):
+    directory, original = cli_fixture(tmp_path)
+    add_slot(directory, original, bar, quantity, status)
+    before = {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    assert 'private-' not in result.stdout and original not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == {'repeated_bar_position_attempt': 1}
+    assert report['unique_records'] == 2
+    assert sum(report['subscription_attempts']['2026-11-05'].values()) == 3
+    assert report['decision_statuses'][status] == (2 if status == 'completed' else 1)
+    assert report['repeated_proposal_events'] == 2
+    assert before == {p: p.read_bytes() for p in before}
+
+
+@pytest.mark.parametrize('quantity', [False, '0', -1, float('inf'), None])
+def test_cli_refuses_invalid_position_identity_without_erasing_attempts(tmp_path, quantity):
+    directory, original = cli_fixture(tmp_path)
+    add_slot(directory, original, '2026-11-05T15:54:00Z', quantity, 'completed')
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    report = json.loads(result.stdout)
+    assert report['errors'] == {'invalid_position_quantity': 1}
+    assert report['unique_records'] == 2
+
+
+@pytest.mark.parametrize('bar,quantity', [
+    ('2026-11-05T15:54:00Z', 0.125),
+    ('2026-11-05T15:49:00Z', 0.0),
+])
+def test_cli_preserves_distinct_positions_and_bars(tmp_path, bar, quantity):
+    directory, original = cli_fixture(tmp_path)
+    add_slot(directory, original, bar, quantity, 'completed')
+    result = run_cli(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['completed_actions'] == {'HOLD': 2}

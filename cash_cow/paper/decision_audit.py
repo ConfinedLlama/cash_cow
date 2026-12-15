@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,6 +37,7 @@ def audit(directory, config, now=None):
         errors['unreadable_usage'] += 1
 
     counts, actions, sessions, records = Counter(), Counter(), {}, {}
+    attempted = set()
     latencies, quote_ages = [], []
     news_packets = cited_packets = 0
     folder = directory / 'ai_decisions'
@@ -63,6 +65,17 @@ def audit(directory, config, now=None):
             status = record['status']
             if status not in {'pending', 'failed', 'completed'}:
                 raise ValueError()
+            # The writer's filename hashes spelling. Check the one-attempt rule
+            # independently using the actual instant and numeric position.
+            quantity = context['position_qty']
+            if (type(quantity) not in (int, float) or quantity < 0
+                    or (type(quantity) is float and not math.isfinite(quantity))):
+                errors['invalid_position_quantity'] += 1
+            else:
+                identity = (bar.astimezone(timezone.utc), quantity)
+                if identity in attempted:
+                    errors['repeated_bar_position_attempt'] += 1
+                attempted.add(identity)
             counts[status] += 1
             sessions.setdefault(day, Counter())[status] += 1
             # Keep failed/pending records in the denominator; never repair them.

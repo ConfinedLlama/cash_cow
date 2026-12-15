@@ -52,6 +52,19 @@ Offline tests cover malformed actions/citations, confidence values, structured o
 
 The preceding US session had no orders because the Mac slept and triggered a monitoring-gap block. Preserve it as an operational incident. The corrected report labels blocked sessions explicitly and retains their actual sleeve returns, including losses; it does not erase bad days or imply a complete strategy evaluation.
 
+### One attempt per feature bar and position
+
+The offline `cash_cow.paper.decision_audit` checks the original filename digest and independently compares the feature bar's UTC instant and numeric position quantity.
+Two spellings of the same timestamp, or quantities such as `0`, `0.0` and `-0.0`, can create different filenames for the same attempted decision.
+Each additional such record raises `repeated_bar_position_attempt`, including pending and failed attempts.
+The quantity must be a finite, nonnegative JSON number.
+Distinct quantities, including partial fills, remain separate without rounding.
+
+The audit keeps physical records, statuses and ledger attempts in its counts when it reports one of these issues.
+The scorecard then marks decision attribution unavailable.
+Repeated journal polls of a single valid decision still count as polls.
+These checks neither rewrite saved files nor change the frozen runner's request keys or retry behavior.
+
 ### Fixed trial attendance audit
 
 `python -m cash_cow.paper.attendance --calendar PATH --start 2026-11-04`
