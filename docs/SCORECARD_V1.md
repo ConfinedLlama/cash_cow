@@ -110,3 +110,24 @@ This is a best-effort consistency check, not a transaction or file lock.
 A write after the last check, or a change reverted between reads, may escape detection.
 The decision archive remains separately integrity-audited; this check does not establish atomicity across all decision/news/configuration files or certify broker state.
 No runtime strategy source, model prompt, configuration, STOP marker or private telemetry is modified by the report.
+
+## December 15 decision and scorecard consistency checks (v1.4)
+
+A synthetic CLI run appended an unmatched proposal immediately after the decision audit.
+Health and attendance agreed on the newer journal, so the old scorecard reported verified decision integrity with zero proposal events.
+
+The scorecard now rebuilds the decision manifest from the shared journal and subscription ledger hashes and the current decision files.
+It checks whether the decision directory appeared or disappeared, including an empty directory.
+Health and attendance must agree on the complete set of hashed sources, including news status and subscription usage.
+Before returning a report, the command rechecks those sources, the accounting export, calendar, reference snapshot and configuration.
+Changes to the recorded bytes alone can trigger review even when the decoded values are identical.
+
+On a detected mismatch the CLI stops before printing scorecard JSON.
+Stable missing subscription evidence still permits reporting available accounting losses with decision attribution marked unavailable.
+Synthetic CLI tests cover ten additional changes between reads, a stable loss with no ledger and a stable decision archive with repeated proposal polls.
+No input data is rewritten.
+
+Sequential reads cannot detect every write after a file's final check or a change reverted between checks.
+The checks establish consistency of observed bytes only.
+They do not authenticate providers, certify strategy performance or independently reconcile the broker.
+The frozen reference, session window, costs and stable-input return calculations are unchanged.

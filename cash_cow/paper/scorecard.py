@@ -232,7 +232,22 @@ def evaluate(snapshot, session_rows, now, calendar):
     return result
 
 
-def verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported):
+def verify_decision_manifest(directory, decisions, health_hashes):
+    """Rebuild the decision audit's relative-path digest with the shared journal and ledger."""
+    folder = directory/'ai_decisions'
+    if folder.is_dir() != ('missing_decision_directory' not in decisions['errors']):
+        raise ValueError()
+    manifest = {name: health_hashes[name] for name in ('events.jsonl', 'ai_subscription_usage.json')
+                if name in health_hashes}
+    for path in folder.glob('*.json'):
+        manifest[str(path.relative_to(directory))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    if digest != decisions['manifest_sha256']:
+        raise ValueError()
+
+
+def verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported,
+                              decisions, input_files):
     """Refuse observed snapshot changes; no locks, repairs or atomicity claim."""
     state_hash = hashlib.sha256(state_raw).hexdigest()
     export_hash = hashlib.sha256(exported).hexdigest()
@@ -243,17 +258,24 @@ def verify_reporting_evidence(directory, performance, operating, coverage, state
             coverage['state_sha256'],
             coverage['health_source_sha256']['state.json'],
         )
-        event_hash = operating['source_sha256']['events.jsonl']
+        health_hashes = operating['source_sha256']
         if (any(value != state_hash for value in state_hashes)
                 or performance['sha256'] != export_hash
-                or event_hash != coverage['health_source_sha256']['events.jsonl']
+                or 'events.jsonl' not in health_hashes
+                or health_hashes != coverage['health_source_sha256']
                 or any(issue != 'elapsed_sessions_require_review' for issue in coverage['issues'])):
             raise ValueError()
-        # Catch writes after the individual audits, including an export change
-        # after its initial consistency check. Missing files also fail closed.
-        for name, expected in (('state.json', state_hash), ('sessions.json', export_hash),
-                               ('events.jsonl', event_hash)):
+        verify_decision_manifest(directory, decisions, health_hashes)
+        # Stable missing optional inputs still permit reporting losses. A newly
+        # present ledger or news file would instead mix different observations.
+        for name in ('ai_subscription_usage.json', 'news/status.json'):
+            if name not in health_hashes and (directory/name).exists():
+                raise ValueError()
+        for name, expected in {**health_hashes, 'sessions.json': export_hash}.items():
             if hashlib.sha256((directory/name).read_bytes()).hexdigest() != expected:
+                raise ValueError()
+        for path, original in input_files:
+            if path.read_bytes() != original:
                 raise ValueError()
     except (OSError, KeyError, TypeError, ValueError):
         raise ValueError('Scorecard evidence changed or is unverifiable; retry or reconcile') from None
@@ -269,7 +291,9 @@ def build_report(path, calendar_path, root=ROOT, now=None):
     raw = path.read_bytes()
     snapshot = json.loads(raw)
     directory = root/'data/telemetry/paper_ai_v1'
-    cfg = json.loads((root/'configs/paper_ai_v1.json').read_text())
+    config_path = root/'configs/paper_ai_v1.json'
+    config_raw = config_path.read_bytes()
+    cfg = json.loads(config_raw)
     performance = load_performance(directory/'sessions.json', now.astimezone(NY).date(), directory/'state.json')
     exported = (directory/'sessions.json').read_bytes()
     if hashlib.sha256(exported).hexdigest() != performance['sha256']:
@@ -284,8 +308,10 @@ def build_report(path, calendar_path, root=ROOT, now=None):
     for row in rows:
         row['coverage'] = coverage_by_day[row['session_date']]
         row['ai_decisions'] = session_decisions(decisions, row['session_date'])
-    verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported)
-    return {'version': 'scorecard_v1.3', 'as_of': iso(now),
+    inputs = ((Path(calendar_path), calendar_raw), (path, raw), (config_path, config_raw))
+    verify_reporting_evidence(directory, performance, operating, coverage, state_raw, exported,
+                              decisions, inputs)
+    return {'version': 'scorecard_v1.4', 'as_of': iso(now),
         'reference_source_sha256': hashlib.sha256(raw).hexdigest(),
         'calendar_source_sha256': hashlib.sha256(calendar_raw).hexdigest(),
         'attendance': coverage,
@@ -297,7 +323,7 @@ def build_report(path, calendar_path, root=ROOT, now=None):
         'sessions': rows,
         'limits': 'SPY rows are hypothetical independent USD 2,000 days, not broker fills or a compounded portfolio. '
                   'Incomplete strategy coverage is retained; no monthly performance or trading edge is certified. '
-                  'State/accounting/event hash consistency was checked; reads are not an atomic transaction. '
+                  'Source bytes and decision inventory were rechecked. Sequential reads are not atomic. '
                   'Decision archive integrity and broker reconciliation remain separate. '
                   'Raw retrospective bars are not model inputs.'}
 

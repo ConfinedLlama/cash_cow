@@ -72,6 +72,23 @@ def mutate(kind):
     elif kind == 'events':
         with (directory / 'events.jsonl').open('a') as stream:
             stream.write(json.dumps({'at': '2026-11-04T21:00:01Z', 'kind': 'stopped'}) + '\n')
+    elif kind == 'proposal':
+        with (directory / 'events.jsonl').open('a') as stream:
+            stream.write(json.dumps({'at': '2026-11-05T16:00:00Z', 'kind': 'ai_proposal',
+                                     'decision_id': 'private-marker'}) + '\n')
+    elif kind == 'inventory':
+        (directory / 'ai_decisions/private-marker.json').write_text('{}')
+    elif kind == 'decision':
+        path = next((directory / 'ai_decisions').glob('*.json'))
+        path.write_bytes(path.read_bytes() + b'\n')
+    elif kind == 'empty_folder':
+        (directory / 'ai_decisions').rmdir()
+    elif kind == 'ledger':
+        (directory / 'ai_subscription_usage.json').write_text('{"2026-11-03":{"preflight-marker":{"status":"failed"}}}')
+    elif kind in {'news', 'calendar', 'reference', 'config'}:
+        path = {'news': directory / 'news/status.json', 'calendar': root / 'calendar.json',
+                'reference': root / 'reference.json', 'config': root / 'configs/paper_ai_v1.json'}[kind]
+        path.write_bytes(path.read_bytes() + b'\n')
 
 original_load = s.load_performance
 def load(*args, **kwargs):
@@ -91,11 +108,16 @@ original_attendance = s.attendance.audit
 def attendance(*args, **kwargs):
     kwargs.setdefault('now', now)
     value = original_attendance(*args, **kwargs)
-    if race.endswith('_after_attendance'): mutate(race.split('_')[0])
+    if race.endswith('_after_attendance'): mutate(race.removesuffix('_after_attendance'))
     return value
 s.attendance.audit = attendance
 original_decisions = s.decision_audit.audit
-s.decision_audit.audit = lambda *args, **kwargs: original_decisions(*args, **dict({'now': now}, **kwargs))
+def decisions(*args, **kwargs):
+    kwargs.setdefault('now', now)
+    value = original_decisions(*args, **kwargs)
+    if race.endswith('_after_decisions'): mutate(race.removesuffix('_after_decisions'))
+    return value
+s.decision_audit.audit = decisions
 sys.argv = ['scorecard', '--snapshot', str(root/'reference.json'), '--calendar', str(root/'calendar.json')]
 s.main()
 '''
@@ -110,14 +132,50 @@ def run_cli(root, race):
 @pytest.mark.parametrize('race', [
     'state_after_accounting', 'state_after_health', 'events_after_health',
     'state_after_attendance', 'export_after_attendance', 'events_after_attendance',
+    'proposal_after_decisions', 'ledger_after_decisions', 'inventory_after_decisions',
+    'empty_folder_after_decisions', 'decision_after_decisions', 'ledger_after_attendance',
+    'news_after_attendance', 'reference_after_attendance', 'calendar_after_attendance',
+    'config_after_attendance',
 ])
 def test_cli_refuses_changed_evidence_without_emitting_scorecard(tmp_path, race):
     write_fixture(tmp_path)
+    if race == 'decision_after_decisions':
+        from test_decision_audit import fixture
+        directory = tmp_path / 'data/telemetry/paper_ai_v1'
+        (directory / 'ai_decisions').rmdir()
+        fixture(directory)
     result = run_cli(tmp_path, race)
     assert result.returncode != 0
     assert result.stdout == ''
     assert 'Scorecard evidence changed or is unverifiable' in result.stderr
     assert 'synthetic_concurrent_write' not in result.stderr
+    assert 'private-marker' not in result.stderr
+
+
+def test_cli_retains_loss_with_stable_missing_ledger_and_unavailable_decisions(tmp_path):
+    write_fixture(tmp_path)
+    directory = tmp_path / 'data/telemetry/paper_ai_v1'
+    (directory / 'ai_subscription_usage.json').unlink()
+    result = run_cli(tmp_path, 'none')
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['sessions'][0]['paper_accounting_return'] == pytest.approx(-.01)
+    assert report['decisions']['errors'] == {'unreadable_usage': 1}
+    assert all(row['ai_decisions']['status'] == 'unavailable' for row in report['sessions'])
+
+
+def test_cli_reconciles_unchanged_nonempty_decision_archive(tmp_path):
+    from test_decision_audit import fixture
+    write_fixture(tmp_path)
+    directory = tmp_path / 'data/telemetry/paper_ai_v1'
+    (directory / 'ai_decisions').rmdir()
+    fixture(directory)
+    result = run_cli(tmp_path, 'none')
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['decisions']['proposal_events'] == 3
+    assert report['decisions']['repeated_proposal_events'] == 2
+    assert report['sessions'][1]['ai_decisions']['completed_actions']['HOLD'] == 1
 
 
 def test_cli_preserves_stable_losses_missing_dates_and_source_hashes(tmp_path):
