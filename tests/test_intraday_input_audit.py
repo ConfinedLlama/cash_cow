@@ -85,11 +85,17 @@ def write_cache(tmp_path):
             'timestamp': daily.index.tz_localize('America/New_York'), 'close': daily.to_numpy()})
         path = raw/f'alpaca_SPY_{timeframe}_2016-01-01_2025-01-01.csv.gz'
         frame.to_csv(path, index=False, compression='gzip')
-        path.with_suffix('.manifest.json').write_text(json.dumps({'sha256': sha256(path)}))
+        path.with_suffix('.manifest.json').write_text(json.dumps({
+            'sha256': sha256(path), 'provider': 'Alpaca SIP', 'timeframe': timeframe,
+            'start': '2016-01-01', 'end_exclusive': '2025-01-01',
+            'rows': len(frame), 'adjustment': 'raw'}))
         paths.append(path)
     reference.rename('Close').to_csv(tmp_path/'data/raw/SPY.csv')
     (tmp_path/'data/manifest.json').write_text(json.dumps({
-        'files': {'SPY': {'sha256': sha256(tmp_path/'data/raw/SPY.csv')}}}))
+        'provider': 'Yahoo Finance via yfinance; unofficial personal research access',
+        'start': '2006-01-01', 'end_exclusive': '2025-01-01',
+        'files': {'SPY': {'sha256': sha256(tmp_path/'data/raw/SPY.csv'),
+                          'rows': 2, 'first': '2022-11-23', 'last': '2022-11-25'}}}))
     return paths
 
 
@@ -131,6 +137,64 @@ def run_cli(root):
                           text=True, timeout=30)
 
 
+@pytest.mark.parametrize('case', ['wrong_feed', 'wrong_window', 'duplicate_hash',
+                                  'duplicate_reference', 'future_minute', 'future_reference'])
+def test_cli_rejects_hash_matching_but_conflicting_provenance(tmp_path, case):
+    minute, daily = write_cache(tmp_path)
+    reference = tmp_path/'data/raw/SPY.csv'
+    manifest = tmp_path/'data/manifest.json'
+    if case in ('wrong_feed', 'duplicate_hash', 'future_minute'):
+        manifest = minute.with_suffix('.manifest.json')
+    elif case == 'wrong_window':
+        manifest = daily.with_suffix('.manifest.json')
+    data = json.loads(manifest.read_bytes())
+    if case == 'wrong_feed':
+        data['provider'] = 'PRIVATE_MARKER'
+    elif case == 'wrong_window':
+        data['end_exclusive'] = '2025-01-02'
+    elif case == 'future_minute':
+        frame = pd.read_csv(minute)
+        # Within the prior New York date but after the UTC download boundary.
+        frame.loc[len(frame)-1, 'timestamp'] = '2024-12-31 19:00:00-05:00'
+        frame.to_csv(minute, index=False, compression='gzip')
+        data['sha256'] = sha256(minute)
+    elif case == 'future_reference':
+        frame = pd.read_csv(reference, index_col=0)
+        frame.loc['2025-01-02'] = 1.
+        frame.to_csv(reference)
+        data['files']['SPY'].update(sha256=sha256(reference), rows=3, last='2025-01-02')
+    raw = json.dumps(data)
+    if case in ('duplicate_hash', 'duplicate_reference'):
+        raw = raw.replace('"sha256":', '"sha256": "PRIVATE_MARKER", "sha256":', 1)
+    manifest.write_text(raw)
+    before = {p: sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2
+    assert not result.stderr
+    assert json.loads(result.stdout) == {
+        'status': 'review_required', 'issues': ['invalid_or_unreadable_input_evidence']}
+    assert before == {p: sha256(p) for p in before}
+
+
+@pytest.mark.parametrize('kind,field,value', [
+    ('1Min', 'timeframe', '1Day'), ('1Day', 'adjustment', 'split'),
+    ('1Min', 'feed', 'iex'), ('1Day', 'symbol', 'OTHER'),
+    ('1Min', 'rows', 601), ('1Day', 'rows', 2.0), ('1Min', 'start', '2015-01-01'),
+    ('reference', 'provider', 'other'), ('reference', 'end_exclusive', '2026-01-01'),
+    ('SPY', 'rows', True), ('SPY', 'first', '2022-11-22'), ('SPY', 'last', '2022-11-26'),
+])
+def test_manifest_roles_and_counts_are_checked_before_calendar_work(tmp_path, kind, field, value):
+    minute, daily = write_cache(tmp_path)
+    path = (tmp_path/'data/manifest.json' if kind in ('reference', 'SPY')
+            else (minute if kind == '1Min' else daily).with_suffix('.manifest.json'))
+    data = json.loads(path.read_bytes())
+    entry = data['files']['SPY'] if kind == 'SPY' else data
+    entry[field] = value
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='provenance'):
+        audit_cache(tmp_path)
+
+
 def test_cli_rejects_reference_drift_against_original_manifest(tmp_path):
     write_cache(tmp_path)
     reference_path = tmp_path/'data/raw/SPY.csv'
@@ -154,10 +218,14 @@ def test_cli_sanitizes_unverifiable_cache_without_diagnostics(tmp_path, kind):
     manifest = tmp_path/'data/manifest.json'
     if kind == 'missing_manifest':
         manifest.unlink()
-    elif kind == 'missing_reference_hash':
-        manifest.write_text('{}')
-    elif kind == 'invalid_hash':
-        manifest.write_text(json.dumps({'files': {'SPY': {'sha256': 'private-invalid-value'}}}))
+    elif kind in ('missing_reference_hash', 'invalid_hash'):
+        data = json.loads(manifest.read_bytes())
+        entry = data['files']['SPY']
+        if kind == 'missing_reference_hash':
+            entry.pop('sha256')
+        else:
+            entry['sha256'] = 'private-invalid-value'
+        manifest.write_text(json.dumps(data))
     else:
         path = paths[0 if kind == 'minute_drift' else 1]
         path.write_bytes(path.read_bytes()+b'changed')

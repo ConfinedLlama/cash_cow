@@ -15,6 +15,42 @@ import pandas_market_calendars as mcal
 from cash_cow.data import ROOT, sha256
 from .data import NY
 
+START = '2016-01-01'
+END = '2025-01-01'
+REFERENCE_START = '2006-01-01'
+REFERENCE_PROVIDER = 'Yahoo Finance via yfinance; unofficial personal research access'
+
+
+def _unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError('Ambiguous input provenance')
+    return record
+
+
+def _check_manifest(manifest, timeframe=None):
+    """Validate the two original downloader contracts before reading prices."""
+    if timeframe is None:
+        expected = {'provider': REFERENCE_PROVIDER, 'start': REFERENCE_START, 'end_exclusive': END}
+    else:
+        expected = {'provider': 'Alpaca SIP', 'timeframe': timeframe, 'adjustment': 'raw',
+                    'start': START, 'end_exclusive': END}
+        # Original sidecars encode SPY in the filename and SIP in the provider.
+        if manifest.get('symbol', 'SPY') != 'SPY' or manifest.get('feed', 'sip') != 'sip':
+            raise ValueError('Conflicting input provenance')
+    if any(manifest.get(key) != value for key, value in expected.items()):
+        raise ValueError('Invalid input provenance')
+
+
+def _bar_timestamps(frame):
+    # The downloader uses UTC bounds. A New York date comparison would allow
+    # the first hours of the reserved UTC interval into the cached evidence.
+    index = pd.DatetimeIndex(pd.to_datetime(frame.timestamp, utc=True))
+    if (index.hasnans or index.min() < pd.Timestamp(START, tz='UTC')
+            or index.max() >= pd.Timestamp(END, tz='UTC')):
+        raise ValueError('Bar timestamps outside input provenance')
+    return index
+
 
 def missing_intervals(index):
     """Group consecutive absent minutes; end is exclusive, not a fill time."""
@@ -98,33 +134,49 @@ def audit_cache(root=ROOT):
     def read_manifest(path):
         content = path.read_bytes()
         manifests[str(path.relative_to(root))] = hashlib.sha256(content).hexdigest()
-        return json.loads(content)
+        try:
+            return json.loads(content, object_pairs_hook=_unique_fields)
+        except RecursionError:
+            raise ValueError('Invalid input provenance') from None
 
-    def read_csv(path, expected, **kwargs):
+    def read_csv(path, entry, **kwargs):
         # Parse the bytes that were verified, not a second pathname read that
         # could belong to a different download or an accidental local edit.
+        expected = entry['sha256']
         if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
             raise ValueError('Invalid cached input hash')
+        if type(entry.get('rows')) is not int or entry['rows'] <= 0:
+            raise ValueError('Invalid input provenance row count')
         content = path.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         if digest != expected:
             raise ValueError('Cached input hash mismatch')
         sources[str(path.relative_to(root))] = digest
-        return pd.read_csv(io.BytesIO(content), **kwargs)
+        frame = pd.read_csv(io.BytesIO(content), **kwargs)
+        if len(frame) != entry['rows']:
+            raise ValueError('Input provenance row count mismatch')
+        return frame
 
     for timeframe in ('1Min', '1Day'):
-        path = raw/f'alpaca_SPY_{timeframe}_2016-01-01_2025-01-01.csv.gz'
+        path = raw/f'alpaca_SPY_{timeframe}_{START}_{END}.csv.gz'
         manifest = read_manifest(path.with_suffix('.manifest.json'))
-        frames[timeframe] = read_csv(path, manifest['sha256'], compression='gzip',
+        _check_manifest(manifest, timeframe)
+        frames[timeframe] = read_csv(path, manifest, compression='gzip',
                                     usecols=['timestamp'] if timeframe == '1Min' else ['timestamp', 'close'])
-    minute_index = pd.DatetimeIndex(pd.to_datetime(frames['1Min'].timestamp, utc=True))
+    minute_index = _bar_timestamps(frames['1Min'])
     daily = frames['1Day']
-    daily.index = pd.DatetimeIndex(pd.to_datetime(daily.timestamp, utc=True)).tz_convert(NY).tz_localize(None).normalize()
+    daily.index = _bar_timestamps(daily).tz_convert(NY).tz_localize(None).normalize()
     reference_path = root/'data/raw/SPY.csv'
     reference_manifest = read_manifest(root/'data/manifest.json')
-    reference = read_csv(reference_path, reference_manifest['files']['SPY']['sha256'],
-                         index_col=0, parse_dates=True)
-    result = diagnose(minute_index, daily.close, reference.Close, '2016-01-01', '2025-01-01')
+    _check_manifest(reference_manifest)
+    entry = reference_manifest['files']['SPY']
+    reference = read_csv(reference_path, entry, index_col=0, parse_dates=True)
+    dates = reference.index
+    if (not isinstance(dates, pd.DatetimeIndex) or dates.tz is not None or dates.hasnans
+            or dates.min() < pd.Timestamp(REFERENCE_START) or dates.max() >= pd.Timestamp(END)
+            or str(dates[0].date()) != entry.get('first') or str(dates[-1].date()) != entry.get('last')):
+        raise ValueError('Reference dates conflict with input provenance')
+    result = diagnose(minute_index, daily.close, reference.Close, START, END)
     if any(sha256(root/path) != digest for path, digest in {**sources, **manifests}.items()):
         raise ValueError('Cached input evidence changed during audit')
     result['source_sha256'] = sources

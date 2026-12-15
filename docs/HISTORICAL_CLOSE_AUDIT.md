@@ -28,10 +28,20 @@ The module is not imported by the paper runner or historical strategy pipeline a
 ## Input provenance guard
 
 The shared `cash_cow.intraday.input_audit` verifies both Alpaca downloads against their sidecar manifests and the comparison SPY file against `data/manifest.json` before computing diagnostics.
+It rejects duplicate JSON keys at every depth, including repeated digests.
+The fixed Alpaca inputs require the original SIP provider, raw adjustment, distinct one-minute and daily roles, and the UTC extraction interval from January 1, 2016 through the start of January 1, 2025 exclusive.
+The original sidecars identify SPY through the file path and SIP through the provider label.
+If a sidecar supplies an additional symbol or feed, it must agree.
+Every bar timestamp must fit those UTC bounds, even if a post-cutoff bar would still fall on the previous New York calendar date.
+The original exchange-local boundary diagnostic continues to flag rows inside the UTC request but outside the local date range.
+The Yahoo reference has its own declared start of January 1, 2006 and the same exclusive end date.
+The checker verifies that its unfiltered SPY dates fit this interval and match the recorded first and last dates before aligning to the shorter bar history.
+All three sources require positive integer row counts matching the parsed records.
 It parses the exact verified bytes, records separate source and manifest hashes, and rechecks those files after analysis.
 Missing or malformed manifests, mismatched hashes and observed changes produce a review failure without price-discrepancy results.
 The input CLI emits a fixed sanitized issue instead of exposing parser or filesystem details.
-Do not regenerate a manifest to make an unexpected file edit pass; preserve the original evidence and investigate a revision separately.
+Preserve original manifests and investigate revisions separately instead of rewriting provenance to fit a changed file.
 These local checks bind the report to recorded evidence but do not authenticate the vendor, establish official-close provenance or make all filesystem reads atomic.
+They do not independently verify the original requests, retrieval timestamps, pagination completeness or vendor coverage.
 Changes after the final check or changes reverted between reads may remain undetected.
 The frozen validation thresholds and historical holdout are unchanged.
