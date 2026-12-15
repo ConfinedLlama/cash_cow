@@ -26,6 +26,19 @@ Reference periods must be completed before publication.
 The archive path uses that local publication date; the rolling route and host must match the protocol exactly.
 The source hash must match the publication month's listed schedule source.
 
+## Precision of release clocks
+
+The planner, schedule checker, journal and availability evaluator use the same clock parser.
+Supply an ISO calendar date, a `T` or space, hours and minutes, optional seconds and an explicit `Z` or numeric offset such as `-05:00` or `-0500`.
+Offsets use whole minutes.
+Fractions of a second must be exactly representable in microseconds.
+For example, `08:30:00.123456000-05:00` is exact, while `08:30:00.123456001-05:00` would lose one nanosecond and fails validation.
+An observation just beyond a freeze, start allowance or completion deadline must never move back onto that boundary through truncation.
+An invalid clock after a journal claim leaves it interrupted and ineligible for retry.
+The original input stays unchanged, and this check cannot establish clock synchronization.
+
+## Order and output
+
 The freeze precedes both the prospective start and the first pre-release slot.
 The start cannot come after any planned pre-release slot.
 The observation cutoff cannot precede the freeze or lie in the future.

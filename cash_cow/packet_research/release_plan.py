@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
 
-from cash_cow.paper.client import timestamp
 from .history import digest
 
 FAMILIES = ('cpi', 'empsit', 'ppi', 'realer')
@@ -22,6 +21,19 @@ DEADLINES = (60, 300, 900, 3600, 86400, 172800)
 NY = ZoneInfo('America/New_York')
 LIMITS = ('Local roster assertions only; manual review must establish the next two '
           'editions and schedule accuracy. No collection, activation or trading permission.')
+
+
+def timestamp(value):
+    """Read a release clock without truncating an instant across a deadline."""
+    # datetime.fromisoformat discards fractional digits beyond microseconds.
+    # Longer fractions are safe only when those extra digits are all zero.
+    if not isinstance(value, str) or not re.fullmatch(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
+        r'(?::[0-9]{2}(?:[.,][0-9]{1,6}0*)?)?(?:Z|[+-][0-9]{2}:?[0-5][0-9])',
+        value,
+    ):
+        raise ValueError('invalid_or_inexact_release_clock')
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
 def fields(value, expected):

@@ -11,9 +11,8 @@ import json
 import math
 from pathlib import Path
 
-from cash_cow.paper.client import timestamp
 from .release_plan import (DEADLINES, ROUTES, build_plan, fields, read_json,
-                           sha256, validate_roster)
+                           sha256, timestamp, validate_roster)
 
 OUTCOMES = {'response', 'network_error', 'timeout', 'access_restricted', 'oversized_body'}
 

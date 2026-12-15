@@ -10,9 +10,8 @@ from pathlib import Path
 import re
 import stat
 
-from cash_cow.paper.client import timestamp
 from .history import digest
-from .release_plan import FAMILIES, NY, month_number, validate_roster
+from .release_plan import FAMILIES, NY, month_number, timestamp, validate_roster
 
 MAX_BYTES = 5_000_000
 VOID_ELEMENTS = frozenset('area base br col embed hr img input link meta param source track wbr'.split())

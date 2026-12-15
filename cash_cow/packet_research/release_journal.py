@@ -10,8 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from cash_cow.paper.client import timestamp
-from .release_plan import build_plan, read_json
+from .release_plan import build_plan, read_json, timestamp
 
 
 LIMIT = 5_000_000

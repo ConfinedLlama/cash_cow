@@ -38,6 +38,7 @@ Each record contains exactly these fields:
 Bodies are read from `bodies/SHA256.bin` relative to the receipt file, with a five-megabyte bound.
 The hash and byte count must match; symlink bodies or a symlink bodies directory fail verification.
 The evaluator rechecks bodies and input-file hashes before returning, without repairing or overwriting evidence.
+The [release clock checks](RELEASE_PLAN.md#precision-of-release-clocks) reject timestamps that would lose precision in a comparison, including a response a fraction of a microsecond beyond an availability deadline.
 Conflicting identity assertions for identical bytes are rejected; the same edition's bytes can appear through both routes.
 
 Identity review must occur at or after document completion and no later than the evaluation cutoff.
