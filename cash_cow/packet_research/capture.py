@@ -15,6 +15,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from cash_cow.paper.client import APIError, PaperClient, TransportError, iso, timestamp
+from .receipts import bar_rows, regular_session
 
 VERSION = 'receipt_capture_v1'
 NY = ZoneInfo('America/New_York')
@@ -62,16 +63,11 @@ def capture(client, wall=lambda: datetime.now(timezone.utc), monotonic=time.mono
     rows = calendar['payload']
     if not isinstance(rows, list) or len(rows) != 1 or rows[0]['date'] != day:
         raise ValueError('invalid_current_session_calendar')
-    def boundary(key):
-        value = datetime.fromisoformat(day+'T'+rows[0][key])
-        if value.tzinfo is not None:
-            raise ValueError('unexpected_calendar_timezone')
-        return value.replace(tzinfo=NY)
-    opened, closed = boundary('open'), boundary('close')
+    opened, closed = regular_session(day, rows[0])
     requested = wall()
     if requested < timestamp(calendar['received_at']):
         raise ValueError('clock_went_backwards_between_requests')
-    if not opened <= requested < closed or not 0 < (closed-opened).total_seconds() <= 390*60:
+    if not opened <= current <= requested < closed:
         raise ValueError('outside_current_regular_session')
     end = requested.replace(second=0, microsecond=0)-timedelta(microseconds=1)
     record.update(session_date=day, calendar=calendar)
@@ -84,15 +80,7 @@ def capture(client, wall=lambda: datetime.now(timezone.utc), monotonic=time.mono
         raise ValueError('capture_crossed_session_boundary')
     if (timestamp(bars['received_at'])-current).total_seconds() > 120:
         raise ValueError('capture_too_slow')
-    payload = bars['payload']
-    if payload.get('next_page_token'):
-        raise ValueError('unexpected_pagination')
-    mapping = payload.get('bars')
-    if not isinstance(mapping, dict) or set(mapping)-{'SPY'}:
-        raise ValueError('unexpected_bar_symbols')
-    prices = mapping.get('SPY') or []
-    if not isinstance(prices, list) or len(prices) > 390:
-        raise ValueError('invalid_bar_count')
+    prices = bar_rows(bars['payload'])
     previous = None
     for row in prices:
         at = timestamp(row['t'])
@@ -125,7 +113,9 @@ def save_capture(record, directory):
     fd, name = tempfile.mkstemp(prefix='.capture-', dir=directory)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
         try:
             os.link(name, target)
         except FileExistsError:
@@ -145,7 +135,7 @@ def main():
         print(json.dumps({'status': record['status'], 'capture_sha256': sha,
                           'bar_count': record.get('bar_count', 0), 'execution_enabled': False}))
         return 0
-    except (APIError, TransportError, OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (APIError, TransportError, OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         # Do not print exception payloads, credentials, raw news or broker data.
         print(json.dumps({'status': 'capture_failed', 'execution_enabled': False}))
         return 2

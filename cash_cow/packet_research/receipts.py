@@ -5,12 +5,40 @@ Legacy tick-start archives must never be promoted to response receipts.
 """
 from datetime import datetime, time, timedelta
 import math
+import re
 from zoneinfo import ZoneInfo
 
 from cash_cow.paper.client import timestamp
 from .history import digest, history_features
 
 NY = ZoneInfo('America/New_York')
+
+
+def regular_session(day, row):
+    """Use the same minute-aligned New York window at acquisition and replay."""
+    def boundary(key):
+        value = row[key]
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{2}:[0-9]{2}(?::00)?', value):
+            raise ValueError('invalid_calendar_clock')
+        return datetime.fromisoformat(day+'T'+value).replace(tzinfo=NY)
+
+    opened, closed = boundary('open'), boundary('close')
+    if opened.time() != time(9, 30) or not 0 < (closed-opened).total_seconds() <= 390*60:
+        raise ValueError('invalid_regular_session')
+    return opened, closed
+
+
+def bar_rows(payload):
+    """An absent symbol is sparse. A malformed symbol value is invalid evidence."""
+    if payload.get('next_page_token') is not None:
+        raise ValueError('unexpected_pagination')
+    mapping = payload.get('bars')
+    if not isinstance(mapping, dict) or set(mapping)-{'SPY'}:
+        raise ValueError('unexpected_bar_symbols')
+    prices = mapping.get('SPY', [])
+    if not isinstance(prices, list) or len(prices) > 390:
+        raise ValueError('invalid_bar_count')
+    return prices
 
 
 def validate_receipt(receipt, cutoff):
@@ -52,14 +80,8 @@ def receipt_history(record, context):
     if (record['session_date'] != day or clock[1].astimezone(NY).date().isoformat() != day
             or not isinstance(rows, list) or len(rows) != 1 or rows[0]['date'] != day):
         raise ValueError('calendar_session_mismatch')
-    def boundary(key):
-        result = datetime.fromisoformat(day+'T'+rows[0][key])
-        if result.tzinfo is not None:
-            raise ValueError('unexpected_calendar_timezone')
-        return result.replace(tzinfo=NY)
-    opened, closed = boundary('open'), boundary('close')
-    if (opened.time() != time(9, 30) or not 0 < (closed-opened).total_seconds() <= 390*60
-            or not opened <= clock[1] <= bars[1] < closed or cutoff >= closed):
+    opened, closed = regular_session(day, rows[0])
+    if not opened <= clock[1] <= bars[1] < closed or cutoff >= closed:
         raise ValueError('outside_regular_session')
     params = record['request_params']
     start, end = timestamp(params['start']), timestamp(params['end'])
@@ -70,12 +92,9 @@ def receipt_history(record, context):
             or not opened <= end < bars[0]
             or not 0 <= (bars[0]-end).total_seconds() <= 120):
         raise ValueError('invalid_bar_request')
-    payload = record['bars']['payload']
-    if payload.get('next_page_token') or set(payload['bars']) != {'SPY'}:
-        raise ValueError('incomplete_or_wrong_symbol_response')
-    prices = payload['bars']['SPY']
+    prices = bar_rows(record['bars']['payload'])
     count = int((end-opened).total_seconds()//60)+1
-    if (not isinstance(prices, list) or not 1 <= count <= 390 or len(prices) != count
+    if (not 1 <= count <= 390 or len(prices) != count
             or type(record['bar_count']) is not int or type(record['expected_minutes']) is not int
             or record['bar_count'] != count or record['expected_minutes'] != count):
         raise ValueError('incomplete_bar_response')

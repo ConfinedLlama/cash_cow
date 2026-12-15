@@ -42,6 +42,16 @@ must enforce response receipt before decision cutoff and preserve both source
 and packet hashes. Historical diagnostics remain labelled legacy timing.
 Model comparison still needs its own fixed prospective start and request budget.
 
+## December 15 acquisition and replay checks
+
+The capture command and offline reader now require the same 09:30 New York open and whole-minute session boundaries.
+The exchange calendar supplies the close, including early closes.
+A shifted opening or malformed close fails before a bar request.
+An empty symbol mapping or empty SPY list still records incomplete coverage.
+An explicitly malformed SPY value or any non-null pagination token fails without publishing a receipt.
+Previous captures remain untouched.
+These checks establish structural consistency only and cannot authenticate an exchange calendar.
+
 ## Offline receipt validation (November 12)
 
 `packet_research.receipts.receipt_history` now validates saved capture payload
