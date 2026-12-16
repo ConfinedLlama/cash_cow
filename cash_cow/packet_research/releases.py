@@ -8,7 +8,7 @@ import math
 import re
 from zoneinfo import ZoneInfo
 
-from cash_cow.paper.client import timestamp
+from .clocks import timestamp
 from .history import digest
 
 METRICS = {

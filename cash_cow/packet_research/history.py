@@ -5,7 +5,7 @@ import json
 import math
 from zoneinfo import ZoneInfo
 
-from cash_cow.paper.client import timestamp
+from .clocks import timestamp
 
 VERSION = 'packet_context_v2'
 LAGS = (5, 15, 30)

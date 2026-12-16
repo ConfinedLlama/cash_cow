@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from cash_cow.paper.client import timestamp
+from .clocks import timestamp
 from .history import digest
 from .packet import ARMS, build_packet, load_spec
 

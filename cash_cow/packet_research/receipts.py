@@ -8,7 +8,7 @@ import math
 import re
 from zoneinfo import ZoneInfo
 
-from cash_cow.paper.client import timestamp
+from .clocks import broker_clock_matches, timestamp
 from .history import digest, history_features
 
 NY = ZoneInfo('America/New_York')
@@ -73,7 +73,7 @@ def receipt_history(record, context):
         raise ValueError('invalid_capture_sequence_or_age')
     broker = record['clock']['payload']
     if (broker['is_open'] is not True
-            or abs((timestamp(broker['timestamp'])-clock[1]).total_seconds()) > 10):
+            or not broker_clock_matches(broker['timestamp'], clock[1])):
         raise ValueError('invalid_broker_clock')
     day = context['session_date']
     rows = record['calendar']['payload']

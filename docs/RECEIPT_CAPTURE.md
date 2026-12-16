@@ -63,3 +63,13 @@ feature rules. This is a pure offline reader, with no runtime imports or calls.
 Local timestamp consistency is not proof of synchronized clocks or source
 identity; preserve the original capture hash alongside normalized features.
 The versioned packet consumer is a separate research step.
+
+## Precision at the decision boundary
+
+The offline capture and packet replay tools compare the broker clock to the inclusive ten-second limit without rounding away a later fractional instant.
+The broker may supply nanoseconds.
+Local receipts, feature bars, release observations, reviews and packet cutoffs must be exactly representable to microseconds.
+Extra trailing zeros are allowed.
+An unsupported fraction requires a review instead of moving the observation onto an earlier cutoff.
+This validation does not increase the precision of the machine clock or certify its synchronization.
+The paper execution client is unchanged.

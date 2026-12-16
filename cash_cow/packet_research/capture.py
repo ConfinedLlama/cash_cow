@@ -14,7 +14,8 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
-from cash_cow.paper.client import APIError, PaperClient, TransportError, iso, timestamp
+from cash_cow.paper.client import APIError, PaperClient, TransportError, iso
+from .clocks import broker_clock_matches, timestamp
 from .receipts import bar_rows, regular_session
 
 VERSION = 'receipt_capture_v1'
@@ -50,7 +51,7 @@ def capture(client, wall=lambda: datetime.now(timezone.utc), monotonic=time.mono
     clock = timed_read(client.clock, wall, monotonic)
     current = timestamp(clock['received_at'])
     broker = clock['payload']
-    if not isinstance(broker.get('is_open'), bool) or abs((current-timestamp(broker['timestamp'])).total_seconds()) > 10:
+    if not isinstance(broker.get('is_open'), bool) or not broker_clock_matches(broker['timestamp'], current):
         raise ValueError('invalid_or_stale_broker_clock')
     record = {'schema': VERSION, 'symbol': 'SPY', 'feed': 'iex',
               'execution_enabled': False, 'clock': clock}
