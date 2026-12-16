@@ -55,3 +55,19 @@ Version 1.2 parses the exact manifest and response bytes whose hashes it records
 An observed change to either a response or the manifest produces the existing sanitized review-required result without trade counts.
 These checks detect ordinary changes during analysis but are not an atomic filesystem snapshot; changes after the final check or reverted between reads may escape detection.
 Matching local hashes do not independently authenticate the provider or establish trade eligibility.
+
+## Probe request and response validation
+
+The audit validates every declared request before opening any response file.
+Each request must have a bounded historical interval, an integer HTTP status of 200, a valid observation time, a unique response basename distinct from the manifest and a lowercase SHA-256 digest.
+If any interval falls outside the declared 2016-2024 window, the audit stops before reading even the first response.
+The manifest alone cannot establish what the provider actually returned.
+
+Both the manifest and every response must have unique JSON object keys at every level.
+A repeated trades field could otherwise hide records and a repeated pagination token could make a partial page appear complete even when the digest matches.
+The CLI returns the existing sanitized review failure without counts on ambiguous evidence.
+
+Use ISO timestamps with an explicit offset or Z, including at most nine fractional second digits.
+The audit rejects higher precision for query boundaries, observations and trades because truncation could move an event across the requested interval.
+The start remains inclusive and the end remains exclusive down to the nanosecond.
+Valid snapshots retain their existing output fields and counts.

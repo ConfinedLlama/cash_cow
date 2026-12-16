@@ -28,7 +28,8 @@ def test_empty_success_is_not_proof_of_no_trading_and_partial_is_not_complete():
 
 @pytest.mark.parametrize('at', [END, '2023-06-05T13:50:59.999999999Z', '2023-06-05T13:51:00', 'NaT'])
 def test_timestamp_bounds_preserve_nanosecond_and_exclusive_end(at):
-    body = response(); body['trades']['SPY'][0]['t'] = at
+    body = response()
+    body['trades']['SPY'][0]['t'] = at
     with pytest.raises(ValueError):
         summarize_response(body, START, END)
 
@@ -38,7 +39,8 @@ def test_rejects_holdout_oversized_interval_invalid_numbers_and_wrong_symbol():
         with pytest.raises(ValueError):
             summarize_response(response(), start, end)
     for value in (True, float('nan'), 0, -1):
-        body = response(); body['trades']['SPY'][0]['p'] = value
+        body = response()
+        body['trades']['SPY'][0]['p'] = value
         with pytest.raises(ValueError):
             summarize_response(body, START, END)
     with pytest.raises(ValueError):
@@ -46,22 +48,29 @@ def test_rejects_holdout_oversized_interval_invalid_numbers_and_wrong_symbol():
 
 
 def test_snapshot_rejects_corruption_missing_provenance_and_duplicate_files(tmp_path):
-    path = tmp_path/'response.json'; path.write_text(json.dumps(response()))
+    path = tmp_path/'response.json'
+    path.write_text(json.dumps(response()))
     probe = {'start': START, 'end_exclusive': END, 'response_file': path.name,
              'response_sha256': sha256(path), 'http_status': 200, 'observed_at': '2026-11-24T10:00:00Z'}
     manifest = {'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
                 'symbol': 'SPY', 'feed': 'sip', 'probes': [probe]}
-    meta = tmp_path/'manifest.json'; meta.write_text(json.dumps(manifest))
+    meta = tmp_path/'manifest.json'
+    meta.write_text(json.dumps(manifest))
     before = path.read_bytes()
     assert audit_snapshot(meta)['probes'][0]['returned_records'] == 1
     assert path.read_bytes() == before
-    manifest['probes'].append(probe); meta.write_text(json.dumps(manifest))
+    manifest['probes'].append(probe)
+    meta.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match='duplicate'):
         audit_snapshot(meta)
-    manifest['probes'].pop(); manifest['feed'] = 'iex'; meta.write_text(json.dumps(manifest))
+    manifest['probes'].pop()
+    manifest['feed'] = 'iex'
+    meta.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match='source'):
         audit_snapshot(meta)
-    manifest['feed'] = 'sip'; meta.write_text(json.dumps(manifest)); path.write_text('{}')
+    manifest['feed'] = 'sip'
+    meta.write_text(json.dumps(manifest))
+    path.write_text('{}')
     with pytest.raises(ValueError, match='hash'):
         audit_snapshot(meta)
 
@@ -129,7 +138,8 @@ def test_condition_groups_preserve_joint_tape_context_and_unknowns():
     ('c', ['\n']), ('c', ['é']), ('z', 'PRIVATE_TAPE'), ('z', []),
 ])
 def test_rejects_malformed_condition_or_tape_metadata(field, value):
-    body = response(); body['trades']['SPY'][0][field] = value
+    body = response()
+    body['trades']['SPY'][0][field] = value
     with pytest.raises(ValueError, match='metadata'):
         summarize_response(body, START, END)
 
@@ -185,3 +195,93 @@ raise SystemExit(audit.main())
         assert report['probes'][0]['response_sha256'] == sha256(path)
         assert report['probes'][0]['returned_records'] == 1
     assert result.stderr == ''
+
+
+# Some JSON decoders stop at a nesting limit, others reach the duplicate key.
+# Both routes must produce the same sanitized CLI failure.
+NESTED = '[' * 10000 + '{"id":1,"id":2}' + ']' * 10000
+
+
+@pytest.mark.parametrize('target,old,new', [
+    ('manifest', '"feed":', '"feed":"iex","feed":'),
+    ('manifest', '"http_status":', '"http_status":429,"http_status":'),
+    ('manifest', '"start":', '"nested":' + NESTED + ',"start":'),
+    ('manifest', START, START.replace('Z', '.0000000001Z')),
+    ('manifest', END, END.replace('Z', '.0000000001Z')),
+    ('manifest', '00:00:00Z', '00:00:00.0000000001Z'),
+    ('response', '"next_page_token":', '"next_page_token":"PRIVATE_MARKER","next_page_token":'),
+    ('response', '"next_page_token":', '"trades":null,"next_page_token":'),
+    ('response', ']},', r'], "\u0053PY":[]},'),
+    ('response', '"t":', '"t":"PRIVATE_MARKER","t":'),
+    ('response', '"trades":', '"nested":' + NESTED + ',"trades":'),
+    ('response', '.000000001Z', '.0000000011Z'),
+], ids=['feed', 'http_status', 'nested_manifest', 'start', 'end', 'observed', 'pagination',
+        'trades', 'escaped_symbol', 'timestamp', 'nested_response', 'trade_precision'])
+def test_cli_rejects_ambiguous_evidence_even_when_hashes_match(tmp_path, target, old, new):
+    """A second key must never hide a record, failed query or remaining page."""
+    import subprocess
+    import sys
+
+    def encode(part, value):
+        raw = json.dumps(value)
+        if part == target:
+            assert raw.count(old) == 1
+            return raw.replace(old, new)
+        return raw
+
+    path = tmp_path/'response.json'
+    meta = tmp_path/'manifest.json'
+    payload = encode('response', response())
+    path.write_text(payload)
+    probe = {'start': START, 'end_exclusive': END, 'response_file': path.name,
+             'response_sha256': sha256(path), 'http_status': 200, 'observed_at': '2023-06-06T00:00:00Z'}
+    manifest = encode('manifest', {'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
+                                   'symbol': 'SPY', 'feed': 'sip', 'probes': [probe]})
+    meta.write_text(manifest)
+    result = subprocess.run([sys.executable, '-B', '-m', 'cash_cow.intraday.trade_audit', str(meta)],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {'status': 'review_required',
+                                         'issues': ['invalid_or_unreadable_probe_evidence']}
+    assert result.stderr == ''
+    assert 'PRIVATE_MARKER' not in result.stdout
+    assert path.read_text() == payload and meta.read_text() == manifest
+
+
+@pytest.mark.parametrize('invalid', [
+    {'start': '2025-01-02T10:00:00Z', 'end_exclusive': '2025-01-02T10:01:00Z'},
+    {'start': '2023-06-05T12:51:00Z'},
+    {'http_status': 429}, {'http_status': 200.0},
+    {'observed_at': '2023-06-05T13:51:59Z'},
+    {'observed_at': '2099-01-01T00:00:00Z'},
+    {'response_sha256': 'bad-digest'}, {'response_file': 'first.json'},
+    {'response_file': 'manifest.json'}, {'response_file': 'a\x00b'},
+])
+def test_check_all_probe_requests_before_reading_any_response(tmp_path, monkeypatch, invalid):
+    from pathlib import Path
+
+    meta = tmp_path/'manifest.json'
+    valid = {'start': START, 'end_exclusive': END, 'response_file': 'first.json',
+             'response_sha256': 'a'*64, 'http_status': 200, 'observed_at': '2026-01-01T00:00:00Z'}
+    bad = {**valid, 'response_file': 'second.json', **invalid}
+    meta.write_text(json.dumps({'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
+                               'symbol': 'SPY', 'feed': 'sip', 'probes': [valid, bad]}))
+    original = Path.read_bytes
+
+    def manifest_only(path):
+        assert path == meta, 'Opened a response before validating the whole manifest'
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', manifest_only)
+    with pytest.raises(ValueError):
+        audit_snapshot(meta, now='2026-01-02T00:00:00Z')
+
+
+def test_valid_probe_with_offset_and_nanoseconds_keeps_all_trades_in_half_open_interval():
+    body = response()
+    last = dict(body['trades']['SPY'][0], t='2023-06-05T13:51:59.999999999Z')
+    body['trades']['SPY'].append(last)
+    start = '2023-06-05T09:51:00.000000001-04:00'
+    assert summarize_response(body, start, END)['returned_records'] == 2
+    with pytest.raises(ValueError):
+        summarize_response(body, start, last['t'])

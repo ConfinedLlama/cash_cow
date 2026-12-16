@@ -4,21 +4,44 @@ from collections import Counter
 import hashlib
 import json
 import math
+import re
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
 from cash_cow.data import sha256
+from .input_audit import _unique_fields
+
+# pandas can silently discard digits beyond nanoseconds, moving a request
+# boundary or a trade onto the wrong side of an inclusive start.
+_TIMESTAMP = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
+    r'(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])'
+)
+
+
+def _instant(value):
+    if not isinstance(value, datetime) and (not isinstance(value, str) or not _TIMESTAMP.fullmatch(value)):
+        raise ValueError('Invalid probe timestamp')
+    at = pd.Timestamp(value)
+    if pd.isna(at) or at.tz is None:
+        raise ValueError('Probe timestamp requires a timezone')
+    return at
+
+
+def _interval(start, end):
+    start, end = _instant(start), _instant(end)
+    if (not pd.Timestamp('2016-01-01', tz='UTC') <= start < end
+            or end > pd.Timestamp('2025-01-01', tz='UTC')
+            or end-start > pd.Timedelta(hours=1)):
+        raise ValueError('Outside bounded historical probe interval')
+    return start, end
 
 
 def summarize_response(body, start, end):
     """Empty successful responses mean no returned records, not no trading."""
-    start, end = pd.Timestamp(start), pd.Timestamp(end)
-    if (pd.isna(start) or pd.isna(end) or start.tz is None or end.tz is None
-            or not pd.Timestamp('2016-01-01', tz='UTC') <= start < end
-            or end > pd.Timestamp('2025-01-01', tz='UTC')
-            or end-start > pd.Timedelta(hours=1)):
-        raise ValueError('Outside bounded historical probe interval')
+    start, end = _interval(start, end)
     token = body['next_page_token']
     if token is not None and (not isinstance(token, str) or not token):
         raise ValueError('Invalid pagination evidence')
@@ -33,9 +56,8 @@ def summarize_response(body, start, end):
     previous = None
     metadata_groups = Counter()
     for row in rows:
-        at = pd.Timestamp(row['t'])
-        if (pd.isna(at) or at.tz is None or not start <= at < end
-                or (previous is not None and at < previous)):
+        at = _instant(row['t'])
+        if not start <= at < end or (previous is not None and at < previous):
             raise ValueError('Trade timestamp outside interval or unordered')
         for field in ('p', 's'):
             value = row[field]
@@ -70,38 +92,44 @@ def summarize_response(body, start, end):
 def audit_snapshot(manifest_path, now=None):
     """Verify private response hashes and request metadata without networking."""
     manifest_path = Path(manifest_path)
-    now = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
-    if pd.isna(now) or now.tz is None:
-        raise ValueError('Audit time must include timezone')
+    now = pd.Timestamp.now(tz='UTC') if now is None else _instant(now)
     manifest_raw = manifest_path.read_bytes()
     manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
-    manifest = json.loads(manifest_raw)
+    manifest = json.loads(manifest_raw, object_pairs_hook=_unique_fields)
     if (manifest['endpoint'] != 'https://data.alpaca.markets/v2/stocks/trades'
             or manifest['symbol'] != 'SPY' or manifest['feed'] != 'sip'):
         raise ValueError('Unrecognized historical probe source')
-    results, seen, response_hashes = [], set(), {}
-    for probe in manifest['probes']:
+    # Check the entire request set before opening even the first response.
+    probes = manifest['probes']
+    if not isinstance(probes, list) or not probes:
+        raise ValueError('No probe evidence')
+    seen = set()
+    for probe in probes:
         name = probe['response_file']
-        if not isinstance(name, str) or Path(name).name != name or name in seen:
+        if (not isinstance(name, str) or '\x00' in name or name in ('', '..', manifest_path.name)
+                or Path(name).name != name or name in seen):
             raise ValueError('Invalid or duplicate response file')
         seen.add(name)
-        path = manifest_path.parent/name
+        if type(probe['http_status']) is not int or probe['http_status'] != 200:
+            raise ValueError('Probe response was not successful')
+        _, end = _interval(probe['start'], probe['end_exclusive'])
+        if not end <= _instant(probe['observed_at']) <= now:
+            raise ValueError('Invalid observation timestamp')
+        if not re.fullmatch('[0-9a-f]{64}', probe['response_sha256']):
+            raise ValueError('Invalid probe response hash')
+
+    results, response_hashes = [], {}
+    for probe in probes:
+        path = manifest_path.parent/probe['response_file']
         response_raw = path.read_bytes()
         digest = hashlib.sha256(response_raw).hexdigest()
         if digest != probe['response_sha256']:
             raise ValueError('Probe response hash mismatch')
         response_hashes[path] = digest
-        if probe['http_status'] != 200:
-            raise ValueError('Probe response was not successful')
-        observed = pd.Timestamp(probe['observed_at'])
-        if (pd.isna(observed) or observed.tz is None or observed > now
-                or observed < pd.Timestamp(probe['end_exclusive'])):
-            raise ValueError('Invalid observation timestamp')
-        summary = summarize_response(json.loads(response_raw), probe['start'], probe['end_exclusive'])
+        body = json.loads(response_raw, object_pairs_hook=_unique_fields)
+        summary = summarize_response(body, probe['start'], probe['end_exclusive'])
         results.append({'start': probe['start'], 'end_exclusive': probe['end_exclusive'],
                         'response_sha256': probe['response_sha256'], **summary})
-    if not results:
-        raise ValueError('No probe evidence')
     if (sha256(manifest_path) != manifest_hash
             or any(sha256(path) != digest for path, digest in response_hashes.items())):
         raise ValueError('Probe evidence changed during audit')
@@ -120,7 +148,7 @@ def main():
     args = parser.parse_args()
     try:
         result = audit_snapshot(args.manifest)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         # Parser exceptions can embed private payload values or local paths.
         print(json.dumps({'status': 'review_required',
                           'issues': ['invalid_or_unreadable_probe_evidence']}))
