@@ -77,3 +77,12 @@ def select_releases(records, as_of):
             'excluded_not_yet_observed': excluded_future, 'excluded_stale': excluded_old,
             'availability': 'available' if selected else 'unavailable',
             'limits': 'Manually verified source assertions; no automatic retrieval, consensus surprise, directional signal or source authenticity guarantee.'}
+
+
+def packet_releases(records, as_of):
+    """Keep archive-wide counts out of the bytes visible at the decision."""
+    selection = select_releases(records, as_of)
+    visible = {key: selection[key] for key in ('values', 'availability', 'limits')}
+    audit = {key: selection[key] for key in ('excluded_not_yet_observed', 'excluded_stale')}
+    audit['version'] = 'release_projection_v1'
+    return visible, audit

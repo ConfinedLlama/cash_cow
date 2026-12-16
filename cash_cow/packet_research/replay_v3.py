@@ -86,7 +86,7 @@ def audit_packets(directory, captures_directory, release_path=None, evidence_pat
                     if arm == 'history_and_releases':
                         values = result['packet']['official_releases']
                         availability[values['availability']] += 1
-                        availability['excluded_not_yet_observed'] += values['excluded_not_yet_observed']
+                        availability['excluded_not_yet_observed'] += result['release_audit']['excluded_not_yet_observed']
                 except BAD_INPUT:
                     # Fixed error category: never echo raw source values.
                     reason = 'packet_validation_failed'

@@ -41,3 +41,18 @@ change is not an annual rate or a surprise relative to an unobserved consensus.
 This audit does not alter `packet_context_v2`, invoke a model, write an active
 news packet or enable trading. A new receipt-aware strategy comparison still
 requires a separate frozen protocol and prospective evaluation.
+
+## December 16 offline packet correction
+
+The v2 and v3 release arms now use `release_projection_v1`.
+Only the selected observations, availability and fixed limitations enter the decision packet.
+The separate `release_audit` records the projection version and counts of stale and later observations.
+Only `result["packet"]` is the prospective model input.
+Archive digests and audit counts describe the full supplied evidence and must remain outside that input.
+
+Previously a future observation changed the earlier packet hash even though its value was excluded.
+Ten later observations could push a 20,000-byte packet over budget by adding a digit to the count.
+The replay commands preserve the aggregate counts and verify the supplied records even when those records arrive after the cutoff.
+A malformed archive can still invalidate a replay.
+Previously generated release-arm hashes and sizes use the old representation and must remain separate.
+No past result, candidate configuration, model or service was changed.

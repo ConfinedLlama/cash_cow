@@ -8,7 +8,7 @@ from .history import digest
 from .packet import ARMS
 from .receipts import receipt_history
 from .release_evidence import verify_release_evidence
-from .releases import select_releases
+from .releases import packet_releases
 
 VERSION = 'packet_context_v3'
 SPEC = {
@@ -43,6 +43,7 @@ def build_packet(context, capture, releases, arm, *, evidence=None, evidence_dir
     if context.get('symbol') != 'SPY' or context.get('feed') != 'iex':
         raise ValueError('symbol_or_feed_mismatch')
     packet = deepcopy(context)
+    release_audit = None
     sources = {'baseline': digest(context), 'specification': digest(spec)}
     if arm != 'baseline':
         packet['price_history'] = receipt_history(capture, context)
@@ -62,7 +63,7 @@ def build_packet(context, capture, releases, arm, *, evidence=None, evidence_dir
                 raise ValueError('release_evidence_directory_required')
             verified = verify_release_evidence(releases, evidence, evidence_directory, context['as_of'])
             sources['release_evidence'] = verified['manifest_sha256']
-        packet['official_releases'] = select_releases(releases, context['as_of'])
+        packet['official_releases'], release_audit = packet_releases(releases, context['as_of'])
         sources['release_archive'] = digest(releases)
     raw = json.dumps(packet, sort_keys=True, allow_nan=False, ensure_ascii=False).encode('utf-8')
     if len(raw) > spec['max_packet_bytes']:
@@ -70,4 +71,5 @@ def build_packet(context, capture, releases, arm, *, evidence=None, evidence_dir
     return {'version': VERSION, 'arm': arm, 'execution_enabled': False, 'packet': packet,
             'packet_bytes': len(raw), 'packet_sha256': hashlib.sha256(raw).hexdigest(),
             'source_sha256': sources,
+            'release_audit': release_audit,
             'limits': 'Offline construction only. Local receipt and manual source consistency, not authenticated source identity, clock synchronization, model performance or executions.'}

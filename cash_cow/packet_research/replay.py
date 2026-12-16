@@ -71,7 +71,7 @@ def audit_packets(directory, release_path=None):
                 if arm == 'history_and_releases':
                     release_data = result['packet']['official_releases']
                     observations[release_data['availability']] += 1
-                    observations['excluded_future_values'] += release_data['excluded_not_yet_observed']
+                    observations['excluded_future_values'] += result['release_audit']['excluded_not_yet_observed']
             except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
                 # Do not echo exceptions that could contain private input strings.
                 arms[arm]['rejected'] += 1

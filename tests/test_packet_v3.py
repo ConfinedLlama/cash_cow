@@ -55,7 +55,7 @@ def test_verified_release_selected_but_later_observation_excluded(tmp_path):
     manifest['reviews'][0]['record_sha256'] = digest(records[0])
     result = build_packet(context, capture, records, 'history_and_releases',
                           evidence=manifest, evidence_directory=tmp_path)
-    assert result['packet']['official_releases']['excluded_not_yet_observed'] == 1
+    assert result['release_audit']['excluded_not_yet_observed'] == 1
     assert result['packet']['official_releases']['values'] == []
     (tmp_path/'capture.txt').write_text('tampered')
     with pytest.raises(ValueError):

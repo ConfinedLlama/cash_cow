@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .history import digest, history_features, VERSION
-from .releases import select_releases
+from .releases import packet_releases
 
 ARMS = ('baseline', 'history', 'history_and_releases')
 
@@ -32,12 +32,13 @@ def build_packet(context, snapshot, releases, arm):
     if context.get('symbol') != spec['symbol'] or context.get('feed') != spec['feed']:
         raise ValueError('symbol_or_feed_mismatch')
     packet = deepcopy(context)
+    release_audit = None
     sources = {'baseline': digest(context), 'specification': digest(spec)}
     if arm != 'baseline':
         packet['price_history'] = history_features(snapshot, context)
         sources['snapshot'] = digest(snapshot)
     if arm == 'history_and_releases':
-        packet['official_releases'] = select_releases(releases, context['as_of'])
+        packet['official_releases'], release_audit = packet_releases(releases, context['as_of'])
         sources['release_archive'] = digest(releases)
     encoded = json.dumps(packet,sort_keys=True,allow_nan=False,ensure_ascii=False).encode('utf-8')
     if len(encoded) > spec['max_packet_bytes']:
@@ -45,4 +46,5 @@ def build_packet(context, snapshot, releases, arm):
     return {'version': VERSION, 'arm': arm, 'execution_enabled': False,
             'packet': packet, 'packet_bytes': len(encoded),
             'packet_sha256': hashlib.sha256(encoded).hexdigest(), 'source_sha256': sources,
+            'release_audit': release_audit,
             'limits': 'Offline construction only. No model decision, execution, return or verified receipt-time claim. Preserve baseline and prior failures.'}
