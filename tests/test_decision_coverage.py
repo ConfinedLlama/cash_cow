@@ -228,3 +228,67 @@ def test_flatten_gate_before_entry_cutoff_and_empty_window_are_retained():
     assert (end - start).total_seconds() == 95 * 60
     start, end, _, spans = partition(opened, closed, [], 200, 10)
     assert start == end and spans == []
+
+
+def test_first_poll_latency_excludes_reuse_and_starts_expiry_at_packet_time(tmp_path):
+    fixture(tmp_path)
+    path = tmp_path / "data/telemetry/paper_ai_v1/events.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events[0]["at"] = "2026-11-05T15:59:08.250000Z"
+    path.write_text("\n".join(map(json.dumps, events)))
+    result = cli(tmp_path)
+    assert result.returncode == 0, result.stderr
+    timing = json.loads(result.stdout)["first_use_timing"]
+    assert timing["completed"] == timing["used"] == 1
+    assert timing["completed_without_poll"] == 0
+    for key, seconds in (
+        ("packet_to_receipt_seconds", 4),
+        ("receipt_to_first_poll_seconds", 4.25),
+        ("packet_to_first_poll_seconds", 8.25),
+        ("ttl_remaining_at_first_poll_seconds", 111.75),
+    ):
+        assert timing[key] == {"count": 1, "min": seconds, "median": seconds, "p95": seconds, "max": seconds}
+    assert "private-" not in result.stdout
+
+
+@pytest.mark.parametrize("with_decision", [False, True])
+def test_no_poll_leaves_first_use_unavailable_even_with_receipt(tmp_path, with_decision):
+    fixture(tmp_path, with_decision)
+    if with_decision:
+        path = tmp_path / "data/telemetry/paper_ai_v1/events.jsonl"
+        path.write_text(path.read_text().splitlines()[-1])
+    result = cli(tmp_path)
+    assert result.returncode == 0, result.stderr
+    timing = json.loads(result.stdout)["first_use_timing"]
+    assert timing["completed"] == timing["completed_without_poll"] == int(with_decision)
+    assert timing["used"] == 0
+    assert timing["packet_to_receipt_seconds"]["count"] == int(with_decision)
+    unavailable = {"count": 0, "min": None, "median": None, "p95": None, "max": None}
+    assert timing["packet_to_first_poll_seconds"] == timing["receipt_to_first_poll_seconds"] == unavailable
+    assert timing["ttl_remaining_at_first_poll_seconds"] == unavailable
+
+
+def test_first_use_nearest_rank_and_inclusive_expiry():
+    from cash_cow.paper.decision_coverage import first_use_timing
+
+    start = timestamp("2026-11-05T15:59:00Z")
+    completions = {i: (start, start + timedelta(seconds=1)) for i in range(1, 21)}
+    polls = {i: {"at": (start + timedelta(seconds=i)).isoformat()} for i in reversed(completions)}
+    result = first_use_timing(completions, polls, 20)
+    assert result["packet_to_first_poll_seconds"] == {
+        "count": 20,
+        "min": 1,
+        "median": 10.5,
+        "p95": 19,
+        "max": 20,
+    }
+    assert result["ttl_remaining_at_first_poll_seconds"]["min"] == 0
+    assert result["receipt_to_first_poll_seconds"]["min"] == 0
+    for invalid in (19, True, 20.0):
+        with pytest.raises(ValueError):
+            first_use_timing(completions, polls, invalid)
+    with pytest.raises(ValueError):
+        first_use_timing({}, polls, 20)
+    polls[1]["at"] = start.isoformat()
+    with pytest.raises(ValueError):
+        first_use_timing(completions, polls, 20)

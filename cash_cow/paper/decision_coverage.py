@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 
 from . import attendance, decision_audit, health, scorecard
 from .client import timestamp
@@ -81,6 +82,48 @@ def region_at(at, start, end, spans):
     return next(label for a, b, label in spans if a <= at < b)
 
 
+def _seconds_summary(samples):
+    ordered = sorted(samples)
+    n = len(ordered)
+    return {
+        "count": n,
+        "min": ordered[0] if n else None,
+        "median": median(ordered) if n else None,
+        "p95": ordered[(95 * n - 1) // 100] if n else None,  # nearest rank
+        "max": ordered[-1] if n else None,
+    }
+
+
+def first_use_timing(completions, first_events, ttl):
+    """Measure observed packet age once per decision, including out-of-session polls."""
+    if type(ttl) is not int or ttl <= 0 or not first_events.keys() <= completions.keys():
+        raise ValueError("invalid_timing_inputs")
+    lifetime = timedelta(seconds=ttl)
+    responses, waits, ages, remaining = [], [], [], []
+    for key, (observed, received) in completions.items():
+        if not timedelta(0) <= received - observed <= lifetime:
+            raise ValueError("invalid_receipt_age")
+        responses.append((received - observed).total_seconds())
+        if key not in first_events:
+            continue
+        first = timestamp(first_events[key]["at"])
+        age = first - observed
+        if first < received or age > lifetime:
+            raise ValueError("invalid_first_poll_age")
+        waits.append((first - received).total_seconds())
+        ages.append(age.total_seconds())
+        remaining.append((lifetime - age).total_seconds())
+    return {
+        "completed": len(responses),
+        "used": len(ages),
+        "completed_without_poll": len(responses) - len(ages),
+        "packet_to_receipt_seconds": _seconds_summary(responses),
+        "receipt_to_first_poll_seconds": _seconds_summary(waits),
+        "packet_to_first_poll_seconds": _seconds_summary(ages),
+        "ttl_remaining_at_first_poll_seconds": _seconds_summary(remaining),
+    }
+
+
 def audit(root, calendar_path, now=None):
     root, calendar_path = Path(root), Path(calendar_path)
     now = now or datetime.now(timezone.utc)
@@ -118,11 +161,15 @@ def audit(root, calendar_path, now=None):
         events.append((timestamp(event["at"]), event))
     if any(a[0] > b[0] for a, b in zip(events, events[1:])):
         raise ValueError("nonmonotonic_events")
-    completed = []
+    completion_times = {}
+    completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
         record = json.loads(path.read_bytes())
         if record["status"] == "completed":
-            completed.append((record["context"]["session_date"], timestamp(record["received_at"])))
+            context = record["context"]
+            received = timestamp(record["received_at"])
+            completion_times[path.stem] = (timestamp(context["as_of"]), received)
+            completed_by_day.setdefault(context["session_date"], []).append(received)
     expected_days = {day for day, _, _ in schedule}
     if not set(decisions["by_session"]) <= expected_days:
         raise ValueError("decisions_outside_original_window")
@@ -158,9 +205,8 @@ def audit(root, calendar_path, now=None):
                 first[region] += 1
             else:
                 repeated[region] += 1
-        for decision_day, received in completed:
-            if decision_day == day:
-                available[region_at(received, start, end, spans)] += 1
+        for received in completed_by_day.get(day, ()):
+            available[region_at(received, start, end, spans)] += 1
         rows.append(
             {
                 "session_date": day,
@@ -196,6 +242,9 @@ def audit(root, calendar_path, now=None):
         or sum(total_completed.values()) != decisions["decision_statuses"].get("completed", 0)
     ):
         raise ValueError("decision_denominator_mismatch")
+    timing = first_use_timing(completion_times, first_events, cfg["ai"]["proposal_ttl_seconds"])
+    if timing["used"] != decisions["unique_decisions_referenced"]:
+        raise ValueError("first_poll_denominator_mismatch")
     if sources(root, calendar_path) != before:
         raise ValueError("changed_evidence")
     return {
@@ -213,6 +262,7 @@ def audit(root, calendar_path, now=None):
         "proposal_polls_outside_regular_sessions": outside_regular,
         "first_consumptions_outside_regular_sessions": outside_first,
         "repeated_polls_outside_regular_sessions": outside_repeated,
+        "first_use_timing": timing,
         "decision_manifest_sha256": decisions["manifest_sha256"],
         "state_sha256": before[directory / "state.json"],
         "events_sha256": before[directory / "events.jsonl"],

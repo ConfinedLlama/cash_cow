@@ -56,3 +56,19 @@ Exit 0 means a consistent observational partition was constructed, even when att
 Exit 2 emits a fixed failure label for unverifiable or changed evidence without private packet text.
 Synthetic CLI controls cover missing sessions, real decision receipts inside long journal intervals, duplicate proposal polls, exact entry cutoffs, shortened sessions and competing writes.
 No runtime service, telemetry or strategy input is modified.
+
+## Time to first recorded use
+
+The `first_use_timing` section measures how old a packet was when the runner first logged its proposal.
+For each completed decision, the audit measures elapsed seconds from packet creation (`context.as_of`) to saved response receipt (`received_at`).
+For decisions with an `ai_proposal` event it also measures the wait from receipt to the first logged poll, total packet age at that poll, and the remaining proposal lifetime.
+The configured lifetime begins at packet creation, so an event exactly at expiry has zero time remaining.
+A later poll of the same decision adds no timing sample, even across a session boundary.
+All matched decisions count, including those first used outside the hypothetical entry window.
+A completion with no poll contributes only to the response statistics and the count of unused completions.
+
+Each distribution reports its own sample size, minimum, median, nearest-rank 95th percentile and maximum.
+An empty distribution has count zero and null statistics.
+Calculate percentiles on paired observations before aggregating because percentiles of individual stages do not generally add up.
+These wall-clock differences include local processing and scheduling.
+They cannot isolate network or model latency, establish uninterrupted availability, or measure order execution.
