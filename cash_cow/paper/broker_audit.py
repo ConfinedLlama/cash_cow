@@ -5,6 +5,7 @@ snapshot, not a broker transaction or permission to trade.
 """
 import argparse
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -22,6 +23,51 @@ def finite(value):
     result = float(value)
     if not math.isfinite(result):raise ValueError('invalid_number')
     return result
+
+
+def _execution_number(value):
+    """Keep the original decimal precision when comparing order terms."""
+    ledger_value = finite(value)
+    exact = Decimal(str(value))
+    if ledger_value == 0 and exact:
+        raise ValueError('ledger_number_underflow')
+    return exact
+
+
+def _execution_issues(payload, broker):
+    """Check the registered regular-hours limit entry or market exit."""
+    issues = []
+    requested = _execution_number(payload['qty'])
+    buy = payload['side'] == 'buy'
+    if payload['type'] != ('limit' if buy else 'market') or payload.get('extended_hours') is not False:
+        issues.append('unregistered_order_terms')
+    if buy:
+        limit = _execution_number(payload['limit_price'])
+        if limit <= 0 or requested != requested.to_integral_value():
+            issues.append('unregistered_order_terms')
+    elif payload.get('limit_price') is not None:
+        issues.append('unregistered_order_terms')
+
+    if broker.get('extended_hours') is not False:
+        issues.append('broker_hours_mismatch')
+    if buy:
+        if _execution_number(broker['limit_price']) != limit:
+            issues.append('broker_limit_mismatch')
+    elif broker.get('limit_price') is not None:
+        issues.append('unexpected_market_order_limit')
+
+    filled = _execution_number(broker['filled_qty'])
+    if _execution_number(broker['qty']) != requested or not 0 <= filled <= requested:
+        raise ValueError('invalid_fill')
+    if broker['status'] == 'filled' and filled != requested:
+        raise ValueError('incomplete_fill')
+    if filled:
+        price = _execution_number(broker['filled_avg_price'])
+        if price <= 0:
+            raise ValueError('invalid_price')
+        if buy and price > limit:
+            issues.append('average_fill_above_buy_limit')
+    return issues
 
 
 def assess(state, config, account, positions, open_orders):
@@ -56,17 +102,17 @@ def assess(state, config, account, positions, open_orders):
                 raise ValueError('invalid_intent')
             broker = order.get('broker')
             if broker is None:
-                pending += 1;continue
-            if not isinstance(broker, dict):raise ValueError('invalid_order')
+                pending += 1
+                continue
+            if not isinstance(broker, dict):
+                raise ValueError('invalid_order')
             if any(broker.get(k) != payload[k] for k in ('client_order_id', 'symbol', 'side', 'type', 'time_in_force')):
                 raise ValueError('intent_response_mismatch')
-            requested, filled = finite(broker['qty']), finite(broker['filled_qty'])
-            if requested != finite(payload['qty']) or not 0 <= filled <= requested:
-                raise ValueError('invalid_fill')
-            if filled and finite(broker['filled_avg_price']) <= 0:raise ValueError('invalid_price')
-            if broker['status'] == 'filled' and filled != requested:raise ValueError('incomplete_fill')
-            if not isinstance(broker['status'], str):raise ValueError('invalid_status')
-            if broker['status'] not in TERMINAL:pending += 1
+            issues.extend(_execution_issues(payload, broker))
+            if not isinstance(broker['status'], str):
+                raise ValueError('invalid_status')
+            if broker['status'] not in TERMINAL:
+                pending += 1
         result['pending_intents'] = pending
         if pending:issues.append('unresolved_order_intents')
         cash, qty, cost = totals(state, config['capital'])
@@ -95,7 +141,7 @@ def assess(state, config, account, positions, open_orders):
         if abs(difference) > .02:issues.append('cash_ledger_mismatch')
         result.update(cash_difference_usd=difference, sleeve_cash_usd=cash,
                       ledger_quantity=qty, modeled_cost_usd=cost)
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, InvalidOperation):
         issues.append('invalid_reconciliation_input')
     result['issues'] = sorted(set(issues))
     result['status'] = 'review_required' if issues else 'reconciliation_checks_passed'

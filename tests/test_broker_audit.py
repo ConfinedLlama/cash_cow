@@ -57,23 +57,108 @@ def test_failures_cannot_be_mistaken_for_flat_success(change, issue):
     assert 'PRIVATE' not in json.dumps(result)
 
 
+def filled_entry():
+    state, cfg, account = fixture()
+    payload = dict(client_order_id='PRIVATE_ORDER', symbol='SPY', side='buy', type='limit',
+                   time_in_force='day', qty='2', extended_hours=False, limit_price='600.00')
+    order = dict(payload=payload, broker=dict(payload, status='filled', filled_qty='2',
+                                             limit_price='600', filled_avg_price='600'))
+    state['orders']['PRIVATE_ORDER'] = order
+    account['cash'] = '98800'
+    positions = [dict(symbol='SPY', qty='2', side='long')]
+    return state, cfg, account, positions, order
+
+
 def test_realistic_filled_intent_and_cost_stress():
-    state,cfg,a=fixture()
-    payload={'client_order_id':'PRIVATE_ORDER','symbol':'SPY','side':'buy','type':'limit','time_in_force':'day','qty':'2'}
-    state['orders']['PRIVATE_ORDER']={'payload':payload,'broker':dict(payload,status='filled',filled_qty='2',filled_avg_price='600')}
-    a['cash']='98800'
-    result=assess(state,cfg,a,[{'symbol':'SPY','qty':'2','side':'long'}],[])
-    assert result['status']=='reconciliation_checks_passed'
-    assert result['sleeve_cash_usd']==800 and result['modeled_cost_usd']==pytest.approx(.64)
-    state['orders']['PRIVATE_ORDER']['broker']['side']='sell'
-    assert 'invalid_reconciliation_input' in assess(state,cfg,a,[],[])['issues']
+    state, cfg, account, positions, order = filled_entry()
+    result = assess(state, cfg, account, positions, [])
+    assert result['status'] == 'reconciliation_checks_passed'
+    assert result['sleeve_cash_usd'] == 800 and result['modeled_cost_usd'] == pytest.approx(.64)
+    order['broker']['side'] = 'sell'
+    assert 'invalid_reconciliation_input' in assess(state, cfg, account, [], [])['issues']
 
 
-def test_unresolved_intent_is_not_retried_or_reported_success():
-    state,cfg,a=fixture()
-    state['orders']['PRIVATE_ORDER']={'payload':{'client_order_id':'PRIVATE_ORDER','symbol':'SPY','side':'buy','type':'limit','time_in_force':'day','qty':'1'}}
-    result=assess(state,cfg,a,[],[])
-    assert result['pending_intents']==1 and 'unresolved_order_intents' in result['issues']
+@pytest.mark.parametrize('target,field,value', [
+    ('broker', 'qty', '2.0000000000000001'),
+    ('broker', 'filled_qty', '2.0000000000000001'),
+    ('broker', 'limit_price', '625'),
+    ('broker', 'limit_price', '600.00000000000001'),
+    ('payload', 'limit_price', None),
+    ('broker', 'limit_price', 'missing'),
+    ('broker', 'limit_price', False),
+    ('broker', 'limit_price', 'NaN'),
+    ('payload', 'extended_hours', True),
+    ('broker', 'extended_hours', True),
+    ('broker', 'extended_hours', 'missing'),
+    ('broker', 'extended_hours', 0),
+    ('broker', 'extended_hours', 'false'),
+])
+def test_matching_cash_and_inventory_do_not_excuse_changed_or_unverifiable_terms(target, field, value):
+    state, cfg, account, positions, order = filled_entry()
+    if value == 'missing':
+        del order[target][field]
+    else:
+        order[target][field] = value
+    before = deepcopy(state)
+    result = assess(state, cfg, account, positions, [])
+    assert result['status'] == 'review_required'
+    assert state == before and 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('status,quantity', [('filled', '2'), ('canceled', '1')])
+@pytest.mark.parametrize('price', ['601', '600.00000000000001'])
+def test_entry_average_above_limit_requires_review_even_after_cancellation(status, quantity, price):
+    state, cfg, account, positions, order = filled_entry()
+    order['broker'].update(status=status, filled_qty=quantity, filled_avg_price=price)
+    positions[0]['qty'] = quantity
+    account['cash'] = str(100000 - int(quantity) * float(price))
+    result = assess(state, cfg, account, positions, [])
+    assert result['issues'] == ['average_fill_above_buy_limit']
+    assert result['status'] == 'review_required'
+
+
+def test_nonzero_fill_too_small_for_the_ledger_requires_review():
+    state, cfg, account, _, order = filled_entry()
+    order['broker'].update(status='canceled', filled_qty='1e-400')
+    account['cash'] = '100000'
+    result = assess(state, cfg, account, [], [])
+    assert result['status'] == 'review_required'
+
+
+@pytest.mark.parametrize('change', ['market_entry', 'fractional_entry', 'limit_exit', 'priced_market_exit', None])
+def test_improved_partial_entry_then_market_sale_can_reconcile_only_on_registered_terms(change):
+    state, cfg, account, _, order = filled_entry()
+    order['broker'].update(status='canceled', filled_qty='1', filled_avg_price='599')
+    sale = dict(client_order_id='PRIVATE_EXIT', symbol='SPY', side='sell', type='market',
+                time_in_force='day', qty='1', extended_hours=False)
+    if change == 'market_entry':
+        for row in order.values():
+            row.update(type='market', limit_price=None)
+    elif change == 'fractional_entry':
+        for row in order.values():
+            row['qty'] = '1.5'
+    elif change == 'limit_exit':
+        sale.update(type='limit', limit_price='598')
+    reply = dict(sale, status='filled', filled_qty='1', filled_avg_price='598')
+    if change == 'priced_market_exit':
+        reply['limit_price'] = '598'
+    state['orders']['PRIVATE_EXIT'] = dict(payload=sale, broker=reply)
+    account['cash'] = '99999'
+    result = assess(state, cfg, account, [], [])
+    assert result['status'] == ('review_required' if change else 'reconciliation_checks_passed')
+    if not change:
+        assert result['sleeve_cash_usd'] == 1999 and result['ledger_quantity'] == 0
+
+
+@pytest.mark.parametrize('missing_terms', [True, False])
+def test_unresolved_intent_is_not_retried_or_reported_success(missing_terms):
+    state, cfg, account, _, order = filled_entry()
+    del order['broker']
+    if missing_terms:
+        del order['payload']['limit_price'], order['payload']['extended_hours']
+    account['cash'] = '100000'
+    result = assess(state, cfg, account, [], [])
+    assert result['pending_intents'] == 1 and 'unresolved_order_intents' in result['issues']
 
 
 def test_wrapper_uses_reads_only_and_detects_concurrent_state_change(tmp_path):
