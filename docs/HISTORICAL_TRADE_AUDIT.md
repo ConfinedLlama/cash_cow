@@ -71,3 +71,20 @@ Use ISO timestamps with an explicit offset or Z, including at most nine fraction
 The audit rejects higher precision for query boundaries, observations and trades because truncation could move an event across the requested interval.
 The start remains inclusive and the end remains exclusive down to the nanosecond.
 Valid snapshots retain their existing output fields and counts.
+
+## Coverage across overlapping trade requests
+
+Run `.venv/bin/python -B -m cash_cow.intraday.gap_probe_coverage MANIFEST [MANIFEST ...]` with distinct local historical trade manifests.
+The command joins the verified SPY gap intervals to each audited trade request after converting timestamps to UTC.
+It checks the input hashes and reruns the trade audits after the comparison.
+Repeated manifest digests invalidate the input, and distinct overlapping requests count only once per missing minute in the coverage total.
+Checks are sequential and cannot detect every temporary change.
+
+Each missing minute receives exactly one classification.
+No overlap means no query.
+Any remaining pagination takes precedence, followed by any overlapping request returning records.
+A request covering a wider interval cannot locate those records within a specific minute.
+For fully paginated empty results, the union must span the entire minute without a hole to count as full coverage.
+The windows may have been queried on different days.
+The summary counts queries outside the gaps separately and preserves all original validation issues with exit 2.
+See the [December 16 evidence review](../reports/research/2026-12-16-trade-gap-coverage.md).
