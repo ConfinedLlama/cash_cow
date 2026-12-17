@@ -12,8 +12,9 @@ import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from cash_cow.packet_research.clocks import provider_timestamp, timestamp
+
 from .ai import validate_proposal
-from .client import timestamp
 
 
 def decode(raw):
@@ -109,13 +110,19 @@ def audit(directory, config, now=None):
                 errors['late_completed_decision'] += 1
             for item in context['news']:
                 first = timestamp(item['first_observed_at'])
-                if not timestamp(item['published_at']) <= timestamp(item['updated_at']) <= first <= observed:
+                published = provider_timestamp(item['published_at'])
+                updated = provider_timestamp(item['updated_at'])
+                if not (published <= updated <= (first, 0) and first <= observed):
                     errors['noncausal_packet_news'] += 1
             news_packets += bool(context['news'])
             cited_packets += bool(proposal['news_ids'])
-            quote_age = (observed-timestamp(context['quote']['t'])).total_seconds()
-            quote_ages.append(quote_age)
-            if not -5 <= quote_age <= config['max_quote_age_seconds']:
+            quote, remainder_ns = provider_timestamp(context['quote']['t'])
+            # Compare integer nanoseconds so flooring a timestamp cannot move
+            # a quote just beyond the future tolerance back onto its boundary.
+            age_us = (observed - quote) // timedelta(microseconds=1)
+            age_ns = age_us * 1000 - remainder_ns
+            quote_ages.append(age_ns / 1_000_000_000)
+            if not -5_000_000_000 <= age_ns <= config['max_quote_age_seconds'] * 1_000_000_000:
                 errors['invalid_packet_quote_age'] += 1
             actions[proposal['action']] += 1
             sessions[day][proposal['action']] += 1

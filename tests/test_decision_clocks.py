@@ -1,0 +1,77 @@
+"""Exercise the offline decision CLI with synthetic clocks and no network."""
+
+import json
+
+import pytest
+
+from test_decision_audit import cli_fixture, run_cli, write
+
+
+def check_cli(root, valid):
+    before = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    result = run_cli(root)
+    assert result.returncode == (0 if valid else 2)
+    assert not result.stderr and 'private-' not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['status'] == ('integrity_checks_passed' if valid else 'review_required')
+    assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    return report
+
+
+@pytest.mark.parametrize('field', ['received_at', 'at', 'as_of', 'first_observed_at'])
+def test_cli_does_not_round_local_times_back_onto_a_boundary(tmp_path, field):
+    directory, slot = cli_fixture(tmp_path)
+    path = directory/'ai_decisions'/f'{slot}.json'
+    record = json.loads(path.read_bytes())
+    if field in ('at', 'as_of'):
+        events = directory/'events.jsonl'
+        event = json.loads(events.read_text().splitlines()[0])
+        event[field] = ('2026-11-05T16:00:00.000000001Z' if field == 'at'
+                        else '2026-11-05T15:59:00.000000001Z')
+        write(events, event)
+    elif field == 'received_at':
+        record[field] = '2026-11-05T16:00:00.000000001Z'
+    else:
+        record['context']['news'][0][field] = '2026-11-05T15:59:00.000000001Z'
+    write(path, record)
+    report = check_cli(tmp_path, False)
+    assert report['decision_statuses'] == {'completed': 1}
+
+
+@pytest.mark.parametrize('published,updated,valid', [
+    ('15:58:59.999999998Z', '10:58:59.999999999-05:00', True),
+    ('15:58:59.999999999Z', '10:58:59.999999998-05:00', False),
+    ('15:58:59.999999999Z', '15:59:00.000000000Z', True),
+    ('15:58:59.999999999Z', '15:59:00.000000001Z', False),
+])
+def test_cli_orders_news_at_provider_precision(tmp_path, published, updated, valid):
+    directory, slot = cli_fixture(tmp_path)
+    path = directory/'ai_decisions'/f'{slot}.json'
+    record = json.loads(path.read_bytes())
+    record['context']['news'][0].update(published_at='2026-11-05T'+published,
+                                        updated_at='2026-11-05T'+updated)
+    write(path, record)
+    report = check_cli(tmp_path, valid)
+    assert report['errors'] == ({} if valid else {'noncausal_packet_news': 1})
+
+
+@pytest.mark.parametrize('time,age,valid', [
+    ('15:57:59.999999999Z', 60.000000001, False),
+    ('15:58:00.000000000Z', 60, True),
+    ('15:58:00.000000001Z', 59.999999999, True),
+    ('10:59:04.999999999-05:00', -4.999999999, True),
+    ('15:59:05.000000000Z', -5, True),
+    ('15:59:05.000000001Z', -5.000000001, False),
+    ('15:59:04.9999999991Z', None, False),
+])
+def test_cli_compares_quote_age_before_rendering_seconds(tmp_path, time, age, valid):
+    directory, slot = cli_fixture(tmp_path)
+    path = directory/'ai_decisions'/f'{slot}.json'
+    record = json.loads(path.read_bytes())
+    record['context']['quote']['t'] = '2026-11-05T'+time
+    write(path, record)
+    report = check_cli(tmp_path, valid)
+    assert report['packet_quote_age_seconds'] == {'min': age, 'max': age}
+    if not valid:
+        issue = 'invalid_decision_record' if age is None else 'invalid_packet_quote_age'
+        assert report['errors'] == {issue: 1}

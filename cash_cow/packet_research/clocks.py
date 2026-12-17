@@ -27,6 +27,14 @@ def timestamp(value):
     return instant
 
 
+def provider_timestamp(value):
+    """Comparable pair of timezone-aware microsecond instant and remaining nanoseconds."""
+    instant, tail = _parts(value)
+    if len(tail) > 3:
+        raise ValueError("inexact_provider_clock")
+    return instant, int(tail.ljust(3, "0"))
+
+
 def broker_clock_matches(value, received):
     """Check the inclusive ten-second tolerance even for nanosecond clocks."""
     instant, tail = _parts(value)

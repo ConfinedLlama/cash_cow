@@ -70,6 +70,11 @@ Exactly reaching the limit is valid historical evidence but leaves no local requ
 A larger count, an invalid subscription limit or duplicate JSON fields in the ledger, decision files or journal requires review.
 Local counts do not establish provider quota or access.
 
+The offline decision audit checks that saved local packet, receipt, first-observation and poll clocks are exactly representable in microseconds.
+It compares provider publication, revision and quote timestamps at nanosecond precision when available.
+The quote age limits include both endpoints.
+These checks cannot recover precision already lost before the evidence was saved or prove clock synchronization.
+
 ### Fixed trial attendance audit
 
 `python -m cash_cow.paper.attendance --calendar PATH --start 2026-11-04`
