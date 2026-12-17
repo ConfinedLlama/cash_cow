@@ -16,6 +16,18 @@ from .ai import validate_proposal
 from .client import timestamp
 
 
+def decode(raw):
+    # Preserve numeric values for the field checks below. A malformed position
+    # must still count as an attempted decision with its own error category.
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('duplicate_evidence_field')
+        return result
+
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
 def audit(directory, config, now=None):
     directory = Path(directory)
     now = now or datetime.now(timezone.utc)
@@ -29,10 +41,10 @@ def audit(directory, config, now=None):
         return raw
 
     try:
-        usage = json.loads(read(directory / 'ai_subscription_usage.json'))
+        usage = decode(read(directory / 'ai_subscription_usage.json'))
         if not isinstance(usage, dict):
             raise ValueError()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         usage = {}
         errors['unreadable_usage'] += 1
 
@@ -45,7 +57,7 @@ def audit(directory, config, now=None):
         errors['missing_decision_directory'] += 1
     for path in sorted(folder.glob('*.json')):
         try:
-            record = json.loads(read(path))
+            record = decode(read(path))
             context = record['context']
             observed = timestamp(context['as_of'])
             day = context['session_date']
@@ -107,11 +119,17 @@ def audit(directory, config, now=None):
                 errors['invalid_packet_quote_age'] += 1
             actions[proposal['action']] += 1
             sessions[day][proposal['action']] += 1
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             errors['invalid_decision_record'] += 1
 
     usage_counts, tokens = {}, Counter()
     preflight_attempts = diagnostic_attempts = 0
+    limit = None
+    if config['ai'].get('backend') == 'codex_subscription':
+        limit = config['ai'].get('daily_request_limit')
+        if type(limit) is not int or not 1 <= limit <= 80:
+            errors['invalid_daily_request_limit'] += 1
+            limit = None
     for day, attempts in usage.items():
         try:
             if date.fromisoformat(day).isoformat() != day:
@@ -124,9 +142,12 @@ def audit(directory, config, now=None):
         if not isinstance(attempts, dict):
             errors['invalid_usage_day'] += 1
             continue
+        # Every reserved slot consumes the local allowance, even on failure.
+        if limit is not None and len(attempts) > limit:
+            errors['daily_request_limit_exceeded'] += 1
         daily = Counter()
         for slot, attempt in attempts.items():
-            if not isinstance(attempt, dict) or attempt.get('status') not in {'pending', 'failed', 'completed'}:
+            if not isinstance(attempt, dict) or attempt.get('status') not in ('pending', 'failed', 'completed'):
                 errors['invalid_usage_attempt'] += 1
                 continue
             daily[attempt['status']] += 1
@@ -160,7 +181,7 @@ def audit(directory, config, now=None):
         errors['unreadable_events'] += 1
     for line in lines:
         try:
-            event = json.loads(line)
+            event = decode(line)
             if not isinstance(event, dict):
                 raise ValueError()
             if event.get('kind') != 'ai_proposal':
@@ -178,7 +199,7 @@ def audit(directory, config, now=None):
                 errors['invalid_consumption_time'] += 1
             if event['action'] != record['proposal']['action'] or timestamp(event['as_of']) != observed:
                 errors['event_decision_mismatch'] += 1
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
             errors['invalid_event'] += 1
 
     return {

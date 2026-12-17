@@ -325,3 +325,43 @@ def test_cli_preserves_distinct_positions_and_bars(tmp_path, bar, quantity):
     result = run_cli(tmp_path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['completed_actions'] == {'HOLD': 2}
+
+
+@pytest.mark.parametrize('limit,total,issue', [
+    (80, 80, None), (80, 81, 'daily_request_limit_exceeded'),
+    (2, 3, 'daily_request_limit_exceeded'), (True, 3, 'invalid_daily_request_limit'),
+    (None, 3, 'invalid_daily_request_limit'), (81, 3, 'invalid_daily_request_limit'),
+])
+def test_cli_checks_all_subscription_slots_by_day(tmp_path, limit, total, issue):
+    directory, slot = cli_fixture(tmp_path)
+    config = dict(CONFIG, ai=dict(CONFIG['ai'], backend='codex_subscription', daily_request_limit=limit))
+    write(tmp_path/'configs/paper_ai_v1.json', config)
+    path = directory/'ai_subscription_usage.json'
+    ledger = json.loads(path.read_bytes())
+    ledger['2026-11-04'] = {'preflight-earlier': {'status': 'failed'}}
+    ledger['2026-11-05'].update({f'diagnostic-{i}': {'status': 'pending'} for i in range(total-2)})
+    write(path, ledger)
+    result = run_cli(tmp_path)
+    assert not result.stderr and slot not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == ({issue: 1} if issue else {})
+    assert result.returncode == (2 if issue else 0)
+    assert report['subscription_attempts']['2026-11-05'] == {
+        'completed': 1, 'failed': 1, 'pending': total-2}
+    assert report['completed_actions'] == {'HOLD': 1}
+
+
+@pytest.mark.parametrize('source', ['ledger', 'record', 'journal'])
+def test_cli_refuses_duplicate_fields_without_echoing_evidence(tmp_path, source):
+    directory, slot = cli_fixture(tmp_path)
+    path = {'ledger': directory/'ai_subscription_usage.json',
+            'record': directory/'ai_decisions'/f'{slot}.json',
+            'journal': directory/'events.jsonl'}[source]
+    field = 'status' if source == 'ledger' else 'action'
+    raw = path.read_text().replace(f'"{field}":', f'"{field}": "private-shadow", "{field}":', 1)
+    path.write_text(raw)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2
+    assert not result.stderr and 'private-' not in result.stdout and slot not in result.stdout
+    assert json.loads(result.stdout)['status'] == 'review_required'
+    assert path.read_text() == raw

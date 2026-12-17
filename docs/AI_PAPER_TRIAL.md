@@ -65,6 +65,11 @@ The scorecard then marks decision attribution unavailable.
 Repeated journal polls of a single valid decision still count as polls.
 These checks neither rewrite saved files nor change the frozen runner's request keys or retry behavior.
 
+The offline audit counts all ledger slots against each New York day's configured subscription allowance, including preflight, diagnostic, pending and failed attempts.
+Exactly reaching the limit is valid historical evidence but leaves no local requests for that date.
+A larger count, an invalid subscription limit or duplicate JSON fields in the ledger, decision files or journal requires review.
+Local counts do not establish provider quota or access.
+
 ### Fixed trial attendance audit
 
 `python -m cash_cow.paper.attendance --calendar PATH --start 2026-11-04`
