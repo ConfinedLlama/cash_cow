@@ -43,6 +43,15 @@ def _check_manifest(manifest, timeframe=None):
 
 
 def _bar_timestamps(frame):
+    # pandas otherwise assumes UTC for naive values and truncates fractions
+    # past nanoseconds, potentially moving an off-grid bar onto a minute.
+    pattern = (
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
+        r'(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])'
+    )
+    if (not pd.api.types.is_string_dtype(frame.timestamp)
+            or not frame.timestamp.str.fullmatch(pattern, na=False).all()):
+        raise ValueError('Invalid bar timestamp format')
     # The downloader uses UTC bounds. A New York date comparison would allow
     # the first hours of the reserved UTC interval into the cached evidence.
     index = pd.DatetimeIndex(pd.to_datetime(frame.timestamp, utc=True))
@@ -152,6 +161,12 @@ def audit_cache(root=ROOT):
         if digest != expected:
             raise ValueError('Cached input hash mismatch')
         sources[str(path.relative_to(root))] = digest
+        # Read the original header as data before pandas renames duplicate
+        # fields or usecols discards a second timestamp or close column.
+        header = pd.read_csv(io.BytesIO(content), compression=kwargs.get('compression'),
+                             header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
+        if header.duplicated().any():
+            raise ValueError('Ambiguous cached CSV header')
         frame = pd.read_csv(io.BytesIO(content), **kwargs)
         if len(frame) != entry['rows']:
             raise ValueError('Input provenance row count mismatch')
