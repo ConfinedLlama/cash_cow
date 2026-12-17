@@ -252,3 +252,29 @@ def test_source_or_manifest_changes_during_analysis_are_refused(tmp_path, monkey
     monkeypatch.setattr(input_audit, 'diagnose', analyze)
     with pytest.raises(ValueError, match='evidence changed'):
         audit_cache(tmp_path)
+
+
+def test_cli_reports_absences_shared_by_both_sources(tmp_path):
+    write_cache(tmp_path)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    report = json.loads(result.stdout)
+    # Only Nov 23 and 25 exist in this nine-year synthetic cache.
+    assert report['missing_reference_closes'] == report['requested_sessions'] - 2
+    assert report['missing_reference_dates'] == report['missing_daily_sessions']
+    assert report['compared_daily_sessions'] == 2
+    assert 'missing_reference_closes' in report['issues']
+
+
+def test_off_calendar_rows_do_not_inflate_reference_gaps_or_discrepancies():
+    minutes, daily, reference = inputs()
+    extra = pd.Timestamp('2022-11-24')
+    daily.loc[extra] = 500.
+    for include_extra in (False, True):
+        if include_extra:
+            reference.loc[extra] = 100.
+        result = diagnose(minutes, daily.sort_index(), reference.sort_index(), '2022-11-23', '2022-11-26')
+        assert result['issues'] == ['unexpected_daily_sessions']
+        assert result['missing_reference_dates'] == []
+        assert result['compared_daily_sessions'] == 2
+        assert result['max_absolute_close_difference_bps'] == 0
