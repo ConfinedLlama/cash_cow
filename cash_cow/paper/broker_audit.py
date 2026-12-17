@@ -4,11 +4,11 @@ All network calls are GETs through the fixed paper client. This is a sequential
 snapshot, not a broker transaction or permission to trade.
 """
 import argparse
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .client import APIError, PaperClient, TransportError
@@ -59,8 +59,13 @@ def _execution_issues(payload, broker):
     filled = _execution_number(broker['filled_qty'])
     if _execution_number(broker['qty']) != requested or not 0 <= filled <= requested:
         raise ValueError('invalid_fill')
-    if broker['status'] == 'filled' and filled != requested:
-        raise ValueError('incomplete_fill')
+    # For this trial's quantity-based orders a cancellation or expiry can
+    # retain earlier partial executions, but must leave some shares unfilled.
+    status = broker['status']
+    if ((status == 'filled' and filled != requested)
+            or (status == 'rejected' and filled != 0)
+            or (status in ('canceled', 'expired') and filled == requested)):
+        raise ValueError('terminal_fill_quantity_mismatch')
     if filled:
         price = _execution_number(broker['filled_avg_price'])
         if price <= 0:

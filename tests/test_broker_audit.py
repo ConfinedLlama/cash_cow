@@ -1,11 +1,13 @@
 """Synthetic broker snapshots only; no API requests or trading outcomes."""
-from copy import deepcopy
 import hashlib
 import json
+import sys
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
+from cash_cow.paper import broker_audit
 from cash_cow.paper.broker_audit import assess, audit
 
 
@@ -186,3 +188,67 @@ def test_transport_errors_hide_payloads(tmp_path):
         def account(self):raise TransportError('PRIVATE_RESPONSE_OR_SECRET')
     result=audit(tmp_path,cfg,Client())
     assert result['issues']==['reconciliation_unavailable'] and 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize("status, quantity, valid", [
+    ("rejected", "1", False),
+    ("rejected", "2", False),
+    ("canceled", "2.0", False),
+    ("expired", "2", False),
+    ("filled", "0", False),
+    ("filled", "1", False),
+    ("rejected", "0", True),
+    ("canceled", "0", True),
+    ("expired", "0", True),
+    ("canceled", "1", True),
+    ("expired", "1", True),
+    ("filled", "2.0", True),
+])
+def test_cli_checks_terminal_status_even_with_matching_totals(
+    tmp_path, monkeypatch, capsys, status, quantity, valid
+):
+    state, cfg, account, positions, order = filled_entry()
+    amount = float(quantity)
+    order["broker"].update(status=status, filled_qty=quantity, filled_avg_price="600" if amount else None)
+    account["cash"] = str(100000 - 600 * amount)
+    positions[0]["qty"] = quantity
+
+    class Client:
+        def account(self):
+            return account
+
+        def positions(self):
+            return positions if amount else []
+
+        def open_orders(self):
+            return []
+
+    # Exercise the real CLI, including the frozen strategy and read-only journal checks.
+    source = Path(broker_audit.__file__).with_name("strategy.py").read_bytes()
+    strategy = tmp_path / "cash_cow/paper/strategy.py"
+    strategy.parent.mkdir(parents=True)
+    strategy.write_bytes(source)
+    state["fingerprint"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode() + source).hexdigest()
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/paper_v1.json").write_text(json.dumps(cfg))
+    journal = tmp_path / "data/telemetry/paper_v1/state.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps(state))
+    before = journal.read_bytes()
+    monkeypatch.setattr(broker_audit, "__file__", str(strategy.with_name("broker_audit.py")))
+    monkeypatch.setattr(broker_audit, "PaperClient", Client)
+    monkeypatch.setattr(sys, "argv", ["broker_audit", "--config", "paper_v1"])
+
+    code = broker_audit.main()
+    output = capsys.readouterr()
+    assert not output.err and "PRIVATE" not in output.out
+    assert journal.read_bytes() == before
+    report = json.loads(output.out)
+    assert code == (0 if valid else 2)
+    assert report["status"] == ("reconciliation_checks_passed" if valid else "review_required")
+    if valid:
+        assert report["cash_difference_usd"] == 0
+        assert report["ledger_quantity"] == amount
+    else:
+        assert report["issues"] == ["invalid_reconciliation_input"]
+        assert report["sleeve_cash_usd"] is None and report["ledger_quantity"] is None
