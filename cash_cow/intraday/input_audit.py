@@ -75,6 +75,23 @@ def missing_intervals(index):
     return intervals
 
 
+def positive_prices(series):
+    """Booleans, complex values and missing observations are not prices."""
+    return (pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
+            and not pd.api.types.is_complex_dtype(series) and not series.isna().any()
+            and np.isfinite(series.to_numpy()).all() and (series > 0).all())
+
+
+def difference_bps(reference, comparison):
+    """Compute a bounded scalar or aligned series on validated positive prices."""
+    with np.errstate(over='ignore', under='ignore', divide='ignore', invalid='ignore'):
+        ratio = reference / comparison
+        result = (ratio - 1) * 10000
+    if not np.all(ratio > 0) or not np.all(np.isfinite(result)):
+        raise ValueError('Unrepresentable close discrepancy')
+    return result
+
+
 def diagnose(minute_index, daily_close, reference_close, start, end):
     """Use exchange-local dates and an exclusive end, retaining all gaps."""
     start, end = pd.Timestamp(start), pd.Timestamp(end)
@@ -90,7 +107,7 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
         index = series.index
         if (index.empty or index.tz is not None or index.has_duplicates or index.hasnans
                 or not index.is_monotonic_increasing or not index.equals(index.normalize())
-                or not np.isfinite(series.to_numpy()).all() or (series <= 0).any()):
+                or not positive_prices(series)):
             raise ValueError('Invalid daily close series')
     schedule = mcal.get_calendar('NYSE').schedule(start, end-pd.Timedelta(days=1))
     if schedule.empty:
@@ -107,7 +124,7 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
     # the calendar before comparing only jointly observed regular sessions.
     missing_reference = schedule.index.difference(reference_close.index)
     paired = schedule.index.intersection(daily_close.index).intersection(reference_close.index)
-    discrepancy = (reference_close.loc[paired]/daily_close.loc[paired]-1)*10000
+    discrepancy = difference_bps(reference_close.loc[paired], daily_close.loc[paired])
     bad = discrepancy[discrepancy.abs() > 10]
     outside = ((minute_index < start.tz_localize(NY)) | (minute_index >= end.tz_localize(NY)))
     issues = []
@@ -207,10 +224,11 @@ def audit_cache(root=ROOT):
 def main():
     try:
         result = audit_cache()
+        rendered = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
         print(json.dumps({'status': 'review_required', 'issues': ['invalid_or_unreadable_input_evidence']}))
         return 2
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(rendered)
     return 2 if result['issues'] else 0
 
 

@@ -3,19 +3,12 @@ import hashlib
 import io
 import json
 
-import numpy as np
 import pandas as pd
 import pandas_market_calendars as mcal
 
 from cash_cow.data import ROOT, sha256
 from .data import NY
-from .input_audit import audit_cache
-
-
-def _positive_numeric(series):
-    return (pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
-            and not pd.api.types.is_complex_dtype(series)
-            and np.isfinite(series.to_numpy()).all() and (series > 0).all())
+from .input_audit import audit_cache, difference_bps, positive_prices
 
 
 def _daily_index(index):
@@ -52,19 +45,16 @@ def compare_ranges(minute, daily, reference):
             or index.max() >= pd.Timestamp('2025-01-01', tz='UTC')):
         raise ValueError('Invalid historical minute evidence')
     if (not {'low', 'high'} <= set(minute.columns)
-            or not all(_positive_numeric(minute[column]) for column in ('low', 'high'))
+            or not all(positive_prices(minute[column]) for column in ('low', 'high'))
             or (minute.low > minute.high).any()):
         raise ValueError('Invalid minute range observations')
-    if (not all(_daily_index(series.index) and _positive_numeric(series) for series in (daily, reference))
+    if (not all(_daily_index(series.index) and positive_prices(series) for series in (daily, reference))
             or not daily.index.equals(reference.index)):
         raise ValueError('Invalid daily comparison observations')
     schedule = mcal.get_calendar('NYSE').schedule(daily.index.min(), daily.index.max())
     if not daily.index.equals(schedule.index):
         raise ValueError('Missing daily sessions')
-    with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
-        discrepancy = (reference/daily-1).abs()*10000
-    if not np.isfinite(discrepancy.to_numpy()).all():
-        raise ValueError('Unrepresentable close discrepancy')
+    discrepancy = difference_bps(reference, daily).abs()
     minute = minute.copy()
     minute.index = minute.index.tz_convert(NY)
     groups = minute.groupby(minute.index.tz_localize(None).normalize()).indices

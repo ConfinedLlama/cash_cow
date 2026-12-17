@@ -1,13 +1,12 @@
 """Compare close definitions offline without selecting or replacing a price."""
 import json
 
-import numpy as np
 import pandas as pd
 import pandas_market_calendars as mcal
 
 from cash_cow.data import ROOT, sha256
 from .data import NY
-from .input_audit import audit_cache
+from .input_audit import audit_cache, difference_bps, positive_prices
 
 
 def compare_closes(minute, daily, reference):
@@ -15,7 +14,7 @@ def compare_closes(minute, daily, reference):
     for series in (minute, daily, reference):
         if (series.empty or series.index.hasnans or series.index.has_duplicates
                 or not series.index.is_monotonic_increasing
-                or not np.isfinite(series.to_numpy()).all() or (series <= 0).any()):
+                or not positive_prices(series)):
             raise ValueError('Invalid close observations')
     if (minute.index.tz is None or not minute.index.equals(minute.index.floor('min'))
             or minute.index.min() < pd.Timestamp('2016-01-01', tz='UTC')
@@ -46,7 +45,7 @@ def compare_closes(minute, daily, reference):
                   'last_observed_minute': final_by_day.get(day)}
         comparisons = {}
         for name, value in values.items():
-            bps = None if value is None else float((reference.loc[day]/value-1)*10000)
+            bps = None if value is None else float(difference_bps(reference.loc[day], value))
             comparisons[name] = bps
             bucket = totals[name]
             if bps is None:
@@ -90,10 +89,11 @@ def audit(root=ROOT):
 def main():
     try:
         result = audit()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        rendered = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
         print(json.dumps({'status': 'review_required', 'issues': ['invalid_or_unreadable_close_evidence']}))
         return 2
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(rendered)
     return 2 if result['input_issues'] else 0
 
 
