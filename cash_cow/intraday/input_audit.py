@@ -157,6 +157,20 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
     }
 
 
+def read_bound_csv(root, baseline, path, **kwargs):
+    """Parse only the very bytes bound by the earlier cache inspection."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != baseline['source_sha256'][str(path.relative_to(root))]:
+        raise ValueError('Historical source changed before analysis')
+    return pd.read_csv(io.BytesIO(raw), compression='gzip' if path.suffix == '.gz' else None, **kwargs)
+
+
+def verify_bindings(root, baseline):
+    bindings = {**baseline['source_sha256'], **baseline['manifest_sha256']}
+    if any(sha256(root/path) != expected for path, expected in bindings.items()):
+        raise ValueError('Historical evidence changed during analysis')
+
+
 def audit_cache(root=ROOT):
     """Verify immutable download hashes before reading the fixed v4 cache."""
     raw = root/'data/raw/intraday'

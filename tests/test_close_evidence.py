@@ -66,3 +66,55 @@ def test_cli_invalid_price_math_is_sanitized(cache, module, case, capsys):
 def test_cli_rejects_invalid_minute_only_comparison(cache, price, capsys):
     update_frame(cache[0], 'close', price)
     assert_review(close_audit, capsys)
+
+
+@pytest.mark.parametrize('which', ['minute', 'daily', 'reference'])
+def test_cli_detects_manifest_changes_during_comparison(cache, capsys, monkeypatch, which):
+    minute, daily, reference = cache
+    manifest = {'minute': minute.with_suffix('.manifest.json'),
+                'daily': daily.with_suffix('.manifest.json'),
+                'reference': reference.parents[1]/'manifest.json'}[which]
+    original = close_audit.compare_closes
+
+    def change_manifest(*args):
+        result = original(*args)
+        manifest.write_bytes(manifest.read_bytes() + b' ')
+        return result
+
+    monkeypatch.setattr(close_audit, 'compare_closes', change_manifest)
+    assert_review(close_audit, capsys)
+
+
+def test_cli_refuses_transient_price_swap_before_comparison(cache, capsys, monkeypatch):
+    # A changed file can be restored by the time a final pathname check runs.
+    original_audit = close_audit.audit_cache
+    original_compare = close_audit.compare_closes
+    path = cache[0]
+    before = path.read_bytes()
+    compared = []
+
+    def swap(root):
+        result = original_audit(root)
+        frame = pd.read_csv(path)
+        frame['close'] *= 2
+        frame.to_csv(path, index=False)
+        return result
+
+    def restore(*args):
+        compared.append(True)
+        path.write_bytes(before)
+        return original_compare(*args)
+
+    monkeypatch.setattr(close_audit, 'audit_cache', swap)
+    monkeypatch.setattr(close_audit, 'compare_closes', restore)
+    assert_review(close_audit, capsys)
+    assert not compared
+
+
+def test_cli_retains_all_six_price_and_manifest_digests(cache, tmp_path, capsys):
+    assert close_audit.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    for group in ('source_sha256', 'manifest_sha256'):
+        assert len(out[group]) == 3
+        assert all(sha256(tmp_path/name) == expected for name, expected in out[group].items())
+    assert out['sessions'] == 2

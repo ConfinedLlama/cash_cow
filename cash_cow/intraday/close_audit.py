@@ -4,9 +4,9 @@ import json
 import pandas as pd
 import pandas_market_calendars as mcal
 
-from cash_cow.data import ROOT, sha256
+from cash_cow.data import ROOT
 from .data import NY
-from .input_audit import audit_cache, difference_bps, positive_prices
+from .input_audit import audit_cache, difference_bps, positive_prices, read_bound_csv, verify_bindings
 
 
 def compare_closes(minute, daily, reference):
@@ -70,20 +70,18 @@ def compare_closes(minute, daily, reference):
 
 def audit(root=ROOT):
     baseline = audit_cache(root)
-    sources = baseline['source_sha256']
     raw = root/'data/raw/intraday'
-    minute_path = raw/'alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz'
-    daily_path = raw/'alpaca_SPY_1Day_2016-01-01_2025-01-01.csv.gz'
-    minute = pd.read_csv(minute_path, usecols=['timestamp', 'close'])
-    minute.index = pd.DatetimeIndex(pd.to_datetime(minute.timestamp, utc=True))
-    daily = pd.read_csv(daily_path, usecols=['timestamp', 'close'])
-    daily.index = pd.DatetimeIndex(pd.to_datetime(daily.timestamp, utc=True)).tz_convert(NY).tz_localize(None).normalize()
-    reference = pd.read_csv(root/'data/raw/SPY.csv', index_col=0, parse_dates=True).Close.reindex(daily.index)
-    result = compare_closes(minute.close, daily.close, reference)
-    if any(sha256(root/path) != digest for path, digest in sources.items()):
-        raise ValueError('Source changed during close comparison')
+    minute = read_bound_csv(root, baseline, raw/'alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz',
+                            usecols=['timestamp', 'close'])
+    minute.index = pd.DatetimeIndex(pd.to_datetime(minute.pop('timestamp'), utc=True))
+    daily = read_bound_csv(root, baseline, raw/'alpaca_SPY_1Day_2016-01-01_2025-01-01.csv.gz',
+                           usecols=['timestamp', 'close'])
+    daily.index = pd.DatetimeIndex(pd.to_datetime(daily.pop('timestamp'), utc=True)).tz_convert(NY).tz_localize(None).normalize()
+    reference = read_bound_csv(root, baseline, root/'data/raw/SPY.csv', index_col=0, parse_dates=True)
+    result = compare_closes(minute.close, daily.close, reference.Close.reindex(daily.index))
+    verify_bindings(root, baseline)
     return {'status': baseline['status'], 'input_issues': baseline['issues'],
-            'source_sha256': sources, **result}
+            'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256'], **result}
 
 
 def main():

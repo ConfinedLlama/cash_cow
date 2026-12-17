@@ -1,7 +1,10 @@
 # Historical close-definition diagnostic
 
 Run `.venv/bin/python -m cash_cow.intraday.close_audit` to compare the existing 2016-2024 SPY cache without fetching or modifying prices.
-The command verifies the original input manifests and rechecks all source hashes after analysis.
+The command verifies the original input manifests and reads the exact bytes matching each verified file hash.
+It rechecks all three data files and all three manifests after comparison and includes both sets of hashes.
+A file swapped before the comparison cannot contribute prices by reverting to the original bytes during the calculation.
+These sequential checks cannot detect every change between reads.
 It retains every original input issue and exits 2 while validation remains blocked.
 
 For every scheduled NYSE session it compares the reference daily close against four separately labelled observations:

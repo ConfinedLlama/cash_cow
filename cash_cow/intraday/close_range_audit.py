@@ -1,14 +1,12 @@
 """Compare daily closes with observed minute ranges without inferring trades."""
-import hashlib
-import io
 import json
 
 import pandas as pd
 import pandas_market_calendars as mcal
 
-from cash_cow.data import ROOT, sha256
+from cash_cow.data import ROOT
 from .data import NY
-from .input_audit import audit_cache, difference_bps, positive_prices
+from .input_audit import audit_cache, difference_bps, positive_prices, read_bound_csv, verify_bindings
 
 
 def _daily_index(index):
@@ -106,28 +104,18 @@ def compare_ranges(minute, daily, reference):
 
 def audit(root=ROOT):
     baseline = audit_cache(root)
-    sources = baseline['source_sha256']
-
-    def read(path, **kwargs):
-        raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != sources[str(path.relative_to(root))]:
-            raise ValueError('Historical source changed before range comparison')
-        return pd.read_csv(io.BytesIO(raw), **kwargs)
-
     raw = root/'data/raw/intraday'
-    minute = read(raw/'alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz', compression='gzip',
-                  usecols=['timestamp', 'low', 'high'])
+    minute = read_bound_csv(root, baseline, raw/'alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz',
+                            usecols=['timestamp', 'low', 'high'])
     minute.index = pd.DatetimeIndex(pd.to_datetime(minute.pop('timestamp'), utc=True))
-    daily = read(raw/'alpaca_SPY_1Day_2016-01-01_2025-01-01.csv.gz', compression='gzip',
-                 usecols=['timestamp', 'close'])
+    daily = read_bound_csv(root, baseline, raw/'alpaca_SPY_1Day_2016-01-01_2025-01-01.csv.gz',
+                           usecols=['timestamp', 'close'])
     daily.index = pd.DatetimeIndex(pd.to_datetime(daily.pop('timestamp'), utc=True)).tz_convert(NY).tz_localize(None).normalize()
-    reference = read(root/'data/raw/SPY.csv', index_col=0, parse_dates=True).Close.reindex(daily.index)
-    result = compare_ranges(minute, daily.close, reference)
-    bindings = {**sources, **baseline['manifest_sha256']}
-    if any(sha256(root/path) != expected for path, expected in bindings.items()):
-        raise ValueError('Historical evidence changed during range comparison')
+    reference = read_bound_csv(root, baseline, root/'data/raw/SPY.csv', index_col=0, parse_dates=True)
+    result = compare_ranges(minute, daily.close, reference.Close.reindex(daily.index))
+    verify_bindings(root, baseline)
     return {'audit_version': '1.0', 'status': baseline['status'], 'unchanged_input_issues': baseline['issues'],
-            'source_sha256': sources, 'manifest_sha256': baseline['manifest_sha256'], **result}
+            'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256'], **result}
 
 
 def main():
