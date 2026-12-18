@@ -16,8 +16,18 @@ import re
 import subprocess
 from zoneinfo import ZoneInfo
 
+if __package__:
+    from .evidence_json import decode_object
+else:  # Preserve direct script use for standalone reports.
+    from evidence_json import decode_object
+
 SGT = ZoneInfo("Asia/Singapore")
 ROOT = Path(__file__).resolve().parents[1]
+_EVIDENCE_ERRORS = (OSError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError, RecursionError)
+
+
+class _UnrepresentablePerformance(ValueError):
+    """Distinguish aggregate failures without exposing arbitrary input errors."""
 
 
 def git(root: Path, *args: str) -> str:
@@ -48,8 +58,8 @@ def load_coverage(state_path: Path | None, data: dict) -> dict:
         if data['mode'] != 'paper' or not data['strategy_id'].endswith('_cost_stress'):
             raise ValueError('Coverage state supports the paper cost-stress export only')
         raw = state_path.read_bytes()
-        state = json.loads(raw)
-        if not isinstance(state, dict) or not isinstance(state.get('sessions'), dict):
+        state = decode_object(raw)
+        if not isinstance(state.get('sessions'), dict):
             raise ValueError('Invalid coverage state')
         result['state_sha256'] = hashlib.sha256(raw).hexdigest()
     for row in rows:
@@ -83,7 +93,7 @@ def load_coverage(state_path: Path | None, data: dict) -> dict:
 def load_performance(path: Path, report_day: date, coverage_state: Path | None = None) -> dict:
     """One mode and frozen strategy per file; gaps are visible, never filled."""
     raw = path.read_bytes()
-    data = json.loads(raw)
+    data = decode_object(raw)
     if data.get("mode") not in {"paper", "live"}:
         raise ValueError("Telemetry mode must be paper or live")
     strategy = data.get("strategy_id", "")
@@ -127,7 +137,7 @@ def load_performance(path: Path, report_day: date, coverage_state: Path | None =
         fees += row["fees"]
         if (not all(math.isfinite(value) for value in (gross, ret * 100, monthly[month], fees))
                 or gross <= 0 or monthly[month] <= 0):
-            raise ValueError('Unrepresentable performance aggregate')
+            raise _UnrepresentablePerformance('Unrepresentable performance aggregate')
         previous_day, previous_nav = session, closing
     monthly = {month: value - 1 for month, value in monthly.items()}
     peak = equity[0]
@@ -140,7 +150,7 @@ def load_performance(path: Path, report_day: date, coverage_state: Path | None =
     if not all(math.isfinite(value) for value in (
             observed_return * 100, net_pnl, drawdown * 100,
             *(value * 100 for value in monthly.values()))):
-        raise ValueError('Unrepresentable performance aggregate')
+        raise _UnrepresentablePerformance('Unrepresentable performance aggregate')
     return {
         "mode": data["mode"], "strategy_id": strategy,
         "sha256": hashlib.sha256(raw).hexdigest(), "sessions": len(rows),
@@ -361,11 +371,16 @@ def main():
             parser.error('--closed-trial-calendar uses only the original trial inputs and current Singapore date')
         try:
             performance, trial = closed_trial_inputs(ROOT, args.closed_trial_calendar, now)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+        except _EVIDENCE_ERRORS:
             parser.error('Closed trial verification failed. No report was written.')
     else:
-        performance = load_performance(args.observations, args.date, args.coverage_state) if args.observations else None
-        trial = load_trial_coverage(args.trial_calendar, args.coverage_state, performance) if args.trial_calendar else None
+        try:
+            performance = load_performance(args.observations, args.date, args.coverage_state) if args.observations else None
+            trial = load_trial_coverage(args.trial_calendar, args.coverage_state, performance) if args.trial_calendar else None
+        except _UnrepresentablePerformance:
+            parser.error('Unrepresentable performance aggregate. No report was written.')
+        except _EVIDENCE_ERRORS:
+            parser.error('Invalid or unreadable performance evidence. No report was written.')
     report = render_report(ROOT, args.date, performance, trial)
     target = ROOT / "reports/daily" / f"{args.date.isoformat()}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
