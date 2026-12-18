@@ -21,7 +21,8 @@ def fixture():
 
 
 def test_flat_reconciliation_is_private_and_read_only():
-    state, cfg, account = fixture();before = deepcopy((state, cfg, account))
+    state, cfg, account = fixture()
+    before = deepcopy((state, cfg, account))
     result = assess(state, cfg, account, [], [])
     assert result['status'] == 'reconciliation_checks_passed'
     assert result['cash_difference_usd'] == 0 and result['sleeve_cash_usd'] == 2000
@@ -33,8 +34,10 @@ def test_flat_reconciliation_is_private_and_read_only():
 @pytest.mark.parametrize('value', [True, None, 'false', 0, 'missing'])
 def test_all_broker_restrictions_must_be_explicitly_false(field, value):
     state,cfg,a=fixture()
-    if value=='missing':a.pop(field)
-    else:a[field]=value
+    if value=='missing':
+        a.pop(field)
+    else:
+        a[field]=value
     result=assess(state,cfg,a,[],[])
     assert result['status']=='review_required'
     assert 'account_inactive_or_blocked' in result['issues']
@@ -45,15 +48,25 @@ def test_all_broker_restrictions_must_be_explicitly_false(field, value):
     ('unowned','unowned_open_order'),('nan','invalid_reconciliation_input'),
     ('orders','invalid_reconciliation_input'),('boolean','invalid_reconciliation_input')])
 def test_failures_cannot_be_mistaken_for_flat_success(change, issue):
-    state,cfg,a = fixture();positions=[];orders=[]
-    if change=='cash':a['cash']='99999'
-    elif change=='account':a['id']='OTHER_PRIVATE_ACCOUNT'
-    elif change=='blocked':a['trading_blocked']=True
-    elif change=='short':positions=[{'symbol':'SPY','qty':'-1','side':'short'}]
-    elif change=='unowned':orders=[{'client_order_id':'PRIVATE_OTHER'}]
-    elif change=='nan':a['cash']='NaN'
-    elif change=='orders':state['orders']=[]
-    elif change=='boolean':a['cash']=True
+    state,cfg,a = fixture()
+    positions=[]
+    orders=[]
+    if change=='cash':
+        a['cash']='99999'
+    elif change=='account':
+        a['id']='OTHER_PRIVATE_ACCOUNT'
+    elif change=='blocked':
+        a['trading_blocked']=True
+    elif change=='short':
+        positions=[{'symbol':'SPY','qty':'-1','side':'short'}]
+    elif change=='unowned':
+        orders=[{'client_order_id':'PRIVATE_OTHER'}]
+    elif change=='nan':
+        a['cash']='NaN'
+    elif change=='orders':
+        state['orders']=[]
+    elif change=='boolean':
+        a['cash']=True
     result=assess(state,cfg,a,positions,orders)
     assert result['status']=='review_required' and issue in result['issues']
     assert 'PRIVATE' not in json.dumps(result)
@@ -168,7 +181,9 @@ def test_wrapper_uses_reads_only_and_detects_concurrent_state_change(tmp_path):
     import cash_cow.paper.broker_audit as module
     source=Path(module.__file__).with_name('strategy.py').read_bytes()
     state['fingerprint']=hashlib.sha256(json.dumps(cfg,sort_keys=True).encode()+source).hexdigest()
-    path=tmp_path/'state.json';path.write_text(json.dumps(state));before=path.read_bytes()
+    path=tmp_path/'state.json'
+    path.write_text(json.dumps(state))
+    before=path.read_bytes()
     class Client:
         def account(self):return a
         def positions(self):return []
@@ -177,17 +192,56 @@ def test_wrapper_uses_reads_only_and_detects_concurrent_state_change(tmp_path):
     assert path.read_bytes()==before
     class Changing(Client):
         def positions(self):
-            state['initial_broker_cash']=99999;path.write_text(json.dumps(state));return []
+            state['initial_broker_cash']=99999
+            path.write_text(json.dumps(state))
+            return []
     assert 'reconciliation_state_changed_during_audit' in audit(tmp_path,cfg,Changing())['issues']
 
 
 def test_transport_errors_hide_payloads(tmp_path):
-    state,cfg,_=fixture();(tmp_path/'state.json').write_text(json.dumps(state))
+    state,cfg,_=fixture()
+    (tmp_path/'state.json').write_text(json.dumps(state))
     from cash_cow.paper.client import TransportError
     class Client:
         def account(self):raise TransportError('PRIVATE_RESPONSE_OR_SECRET')
     result=audit(tmp_path,cfg,Client())
     assert result['issues']==['reconciliation_unavailable'] and 'PRIVATE' not in json.dumps(result)
+
+
+def configure_cli(tmp_path, monkeypatch, state, cfg, account, positions):
+    class Client:
+        def account(self):
+            return account
+
+        def positions(self):
+            return positions
+
+        def open_orders(self):
+            return []
+
+    # Exercise the real CLI, including the frozen strategy and read-only journal checks.
+    source = Path(broker_audit.__file__).with_name("strategy.py").read_bytes()
+    strategy = tmp_path / "cash_cow/paper/strategy.py"
+    strategy.parent.mkdir(parents=True)
+    strategy.write_bytes(source)
+    state["fingerprint"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode() + source).hexdigest()
+    (tmp_path / "configs").mkdir()
+    config = tmp_path / "configs/paper_v1.json"
+    config.write_text(json.dumps(cfg))
+    journal = tmp_path / "data/telemetry/paper_v1/state.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps(state))
+    monkeypatch.setattr(broker_audit, "__file__", str(strategy.with_name("broker_audit.py")))
+    monkeypatch.setattr(broker_audit, "PaperClient", Client)
+    monkeypatch.setattr(sys, "argv", ["broker_audit", "--config", "paper_v1"])
+    return config, journal, Client
+
+
+def run_cli(capsys):
+    code = broker_audit.main()
+    output = capsys.readouterr()
+    assert not output.err and "PRIVATE" not in output.out
+    return code, json.loads(output.out)
 
 
 @pytest.mark.parametrize("status, quantity, valid", [
@@ -213,37 +267,10 @@ def test_cli_checks_terminal_status_even_with_matching_totals(
     account["cash"] = str(100000 - 600 * amount)
     positions[0]["qty"] = quantity
 
-    class Client:
-        def account(self):
-            return account
-
-        def positions(self):
-            return positions if amount else []
-
-        def open_orders(self):
-            return []
-
-    # Exercise the real CLI, including the frozen strategy and read-only journal checks.
-    source = Path(broker_audit.__file__).with_name("strategy.py").read_bytes()
-    strategy = tmp_path / "cash_cow/paper/strategy.py"
-    strategy.parent.mkdir(parents=True)
-    strategy.write_bytes(source)
-    state["fingerprint"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode() + source).hexdigest()
-    (tmp_path / "configs").mkdir()
-    (tmp_path / "configs/paper_v1.json").write_text(json.dumps(cfg))
-    journal = tmp_path / "data/telemetry/paper_v1/state.json"
-    journal.parent.mkdir(parents=True)
-    journal.write_text(json.dumps(state))
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, positions if amount else [])
     before = journal.read_bytes()
-    monkeypatch.setattr(broker_audit, "__file__", str(strategy.with_name("broker_audit.py")))
-    monkeypatch.setattr(broker_audit, "PaperClient", Client)
-    monkeypatch.setattr(sys, "argv", ["broker_audit", "--config", "paper_v1"])
-
-    code = broker_audit.main()
-    output = capsys.readouterr()
-    assert not output.err and "PRIVATE" not in output.out
+    code, report = run_cli(capsys)
     assert journal.read_bytes() == before
-    report = json.loads(output.out)
     assert code == (0 if valid else 2)
     assert report["status"] == ("reconciliation_checks_passed" if valid else "review_required")
     if valid:
@@ -252,3 +279,84 @@ def test_cli_checks_terminal_status_even_with_matching_totals(
     else:
         assert report["issues"] == ["invalid_reconciliation_input"]
         assert report["sleeve_cash_usd"] is None and report["ledger_quantity"] is None
+
+
+@pytest.fixture
+def filled_cli(tmp_path, monkeypatch):
+    state, cfg, account, positions, _ = filled_entry()
+    return configure_cli(tmp_path, monkeypatch, state, cfg, account, positions)
+
+
+@pytest.mark.parametrize("file, original, replacement", [
+    ("config", '"capital":', '"capital": 100, "capital":'),
+    ("config", '"mode":', r'"m\u006fde": "PRIVATE", "mode":'),
+    ("state", '"halt":', '"halt": "PRIVATE_HALT", "halt":'),
+    ("state", '"orders": {', '"orders": {"PRIVATE_ORDER": null, '),
+    ("state", '"filled_qty":', '"filled_qty": "0", "filled_qty":'),
+    ("state", '"orders":', '"extra": NaN, "orders":'),
+    ("state", '"orders":', '"extra": 1e999, "orders":'),
+    ("config", '"capital":', '"extra": -Infinity, "capital":'),
+])
+def test_cli_rejects_ambiguous_or_unreadable_files_before_broker_reads(
+    filled_cli, monkeypatch, capsys, file, original, replacement
+):
+    config, journal, client = filled_cli
+    path = config if file == "config" else journal
+    raw = path.read_text()
+    assert original in raw
+    invalid = raw.replace(original, replacement, 1)
+    path.write_text(invalid)
+    monkeypatch.setattr(client, "account", lambda self: pytest.fail("Unexpected broker read"))
+
+    code, report = run_cli(capsys)
+    assert code == 2 and report["status"] == "review_required"
+    assert report["issues"] == ["configuration_unavailable" if file == "config" else "reconciliation_unavailable"]
+    assert path.read_text() == invalid
+
+
+@pytest.mark.parametrize("halt", ["missing", False, 0, "", "   ", [], {}, "PRIVATE_HALT"])
+def test_cli_requires_explicit_null_for_a_clear_journal(filled_cli, capsys, halt):
+    _, journal, _ = filled_cli
+    state = json.loads(journal.read_text())
+    if halt == "missing":
+        del state["halt"]
+    else:
+        state["halt"] = halt
+    journal.write_text(json.dumps(state))
+    before = journal.read_bytes()
+    code, report = run_cli(capsys)
+    assert code == 2 and report["status"] == "review_required"
+    assert report["issues"] == ["journal_halted" if halt == "PRIVATE_HALT" else "invalid_reconciliation_input"]
+    assert journal.read_bytes() == before
+
+
+@pytest.mark.parametrize("change, issue", [
+    ("duplicate", "reconciliation_unavailable"),
+    ("missing_halt", "reconciliation_state_changed_during_audit"),
+    ("changed_type", "reconciliation_state_changed_during_audit"),
+    ("heartbeat", None),
+])
+def test_cli_rechecks_evidence_without_blocking_heartbeat_updates(
+    filled_cli, monkeypatch, capsys, change, issue
+):
+    _, journal, client = filled_cli
+
+    def open_orders(self):
+        state = json.loads(journal.read_text())
+        if change == "duplicate":
+            journal.write_text('{"halt": "PRIVATE_HALT", ' + json.dumps(state)[1:])
+        else:
+            if change == "missing_halt":
+                del state["halt"]
+            elif change == "changed_type":
+                state["orders"]["PRIVATE_ORDER"]["broker"]["extended_hours"] = 0
+            else:
+                state["last_event"] = {"kind": "heartbeat"}
+            journal.write_text(json.dumps(state, sort_keys=True, indent=2))
+        return []
+
+    monkeypatch.setattr(client, "open_orders", open_orders)
+    code, report = run_cli(capsys)
+    assert code == (2 if issue else 0)
+    assert report["status"] == ("review_required" if issue else "reconciliation_checks_passed")
+    assert report["issues"] == ([issue] if issue else [])

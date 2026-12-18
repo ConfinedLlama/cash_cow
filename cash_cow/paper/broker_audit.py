@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from ..evidence_json import decode_object
 from .client import APIError, PaperClient, TransportError
 from .runner import TERMINAL, totals, validate_config
 
@@ -21,8 +22,15 @@ def finite(value):
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ValueError('invalid_number')
     result = float(value)
-    if not math.isfinite(result):raise ValueError('invalid_number')
+    if not math.isfinite(result):
+        raise ValueError('invalid_number')
     return result
+
+
+def _core_snapshot(state):
+    # Dict equality treats False and 0 as equal. Preserve types and missing keys
+    # while ignoring key order, whitespace and unrelated heartbeat updates.
+    return json.dumps({k: state[k] for k in CORE_FIELDS if k in state}, sort_keys=True)
 
 
 def _execution_number(value):
@@ -84,20 +92,30 @@ def assess(state, config, account, positions, open_orders):
     issues = result['issues']
     try:
         validate_config(config)
-        if config['symbol'] != 'SPY' or config['mode'] != 'paper':raise ValueError('config')
-        if not isinstance(state, dict) or not isinstance(state['orders'], dict):raise ValueError('state')
-        if not isinstance(account['id'], str) or not account['id']:raise ValueError('account')
+        if config['symbol'] != 'SPY' or config['mode'] != 'paper':
+            raise ValueError('config')
+        if not isinstance(state, dict) or not isinstance(state['orders'], dict):
+            raise ValueError('state')
+        if not isinstance(account['id'], str) or not account['id']:
+            raise ValueError('account')
         result['identity_matches'] = hashlib.sha256(account['id'].encode()).hexdigest() == state['account_fingerprint']
-        if not result['identity_matches']:issues.append('account_identity_mismatch')
+        if not result['identity_matches']:
+            issues.append('account_identity_mismatch')
         if account['status'] != 'ACTIVE' or any(
             account.get(field) is not False
             for field in ('trading_blocked', 'account_blocked', 'trade_suspended_by_user')
         ):
             issues.append('account_inactive_or_blocked')
-        if state.get('halt'):issues.append('journal_halted')
-        if not isinstance(positions, list) or not isinstance(open_orders, list):raise ValueError('inventories')
+        halt = state['halt']
+        if halt is not None:
+            if not isinstance(halt, str) or not halt.strip():
+                raise ValueError('invalid_halt')
+            issues.append('journal_halted')
+        if not isinstance(positions, list) or not isinstance(open_orders, list):
+            raise ValueError('inventories')
         result['position_count'], result['open_order_count'] = len(positions), len(open_orders)
-        if len(open_orders) >= 500:issues.append('open_inventory_may_be_truncated')
+        if len(open_orders) >= 500:
+            issues.append('open_inventory_may_be_truncated')
         pending = 0
         for cid, order in state['orders'].items():
             payload = order['payload']
@@ -119,31 +137,40 @@ def assess(state, config, account, positions, open_orders):
             if broker['status'] not in TERMINAL:
                 pending += 1
         result['pending_intents'] = pending
-        if pending:issues.append('unresolved_order_intents')
+        if pending:
+            issues.append('unresolved_order_intents')
         cash, qty, cost = totals(state, config['capital'])
         actual = 0.0
-        if len(positions) > 1:issues.append('unexpected_position_inventory')
+        if len(positions) > 1:
+            issues.append('unexpected_position_inventory')
         for position in positions:
-            if position['symbol'] != 'SPY':issues.append('unowned_position')
+            if position['symbol'] != 'SPY':
+                issues.append('unowned_position')
             amount = finite(position['qty'])
-            if amount < 0 or position.get('side') != 'long':issues.append('unexpected_short_position')
+            if amount < 0 or position.get('side') != 'long':
+                issues.append('unexpected_short_position')
             actual += amount
-        if abs(actual-qty) > 1e-6:issues.append('position_ledger_mismatch')
+        if abs(actual-qty) > 1e-6:
+            issues.append('position_ledger_mismatch')
         for order in open_orders:
             cid = order['client_order_id']
             if cid not in state['orders']:
-                issues.append('unowned_open_order');continue
+                issues.append('unowned_open_order')
+                continue
             if order != state['orders'][cid].get('broker'):
                 # Conservative: changed fills/status require a fresh audit after
                 # the runner reconciles; this tool never accepts broker updates.
                 issues.append('open_order_snapshot_mismatch')
-        if open_orders:issues.append('open_orders_require_review')
+        if open_orders:
+            issues.append('open_orders_require_review')
         initial = finite(state['initial_broker_cash'])
-        if initial < config['capital']:raise ValueError('invalid_initial_cash')
+        if initial < config['capital']:
+            raise ValueError('invalid_initial_cash')
         difference = finite(account['cash'])-(initial+cash-config['capital'])
         if not all(math.isfinite(v) for v in (cash, qty, cost, difference)):
             raise ValueError('nonfinite_reconciliation')
-        if abs(difference) > .02:issues.append('cash_ledger_mismatch')
+        if abs(difference) > .02:
+            issues.append('cash_ledger_mismatch')
         result.update(cash_difference_usd=difference, sleeve_cash_usd=cash,
                       ledger_quantity=qty, modeled_cost_usd=cost)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, InvalidOperation):
@@ -157,21 +184,26 @@ def audit(directory, config, client=None):
     directory = Path(directory)
     now = datetime.now(timezone.utc)
     try:
-        raw = (directory/'state.json').read_bytes();state = json.loads(raw)
+        raw = (directory/'state.json').read_bytes()
+        state = decode_object(raw)
         strategy = Path(__file__).with_name('strategy.py').read_bytes()
-        if config.get('ai'):strategy += Path(__file__).with_name('ai.py').read_bytes()
-        frozen = hashlib.sha256(json.dumps(config, sort_keys=True).encode()+strategy).hexdigest()
+        if config.get('ai'):
+            strategy += Path(__file__).with_name('ai.py').read_bytes()
+        config_bytes = json.dumps(config, sort_keys=True, allow_nan=False).encode()
+        frozen = hashlib.sha256(config_bytes + strategy).hexdigest()
         client = client or PaperClient()
         account, positions, orders = client.account(), client.positions(), client.open_orders()
         result = assess(state, config, account, positions, orders)
-        if state.get('fingerprint') != frozen:result['issues'].append('frozen_configuration_mismatch')
-        after = json.loads((directory/'state.json').read_bytes())
-        if any(state.get(k) != after.get(k) for k in CORE_FIELDS):
+        if state.get('fingerprint') != frozen:
+            result['issues'].append('frozen_configuration_mismatch')
+        after = decode_object((directory/'state.json').read_bytes())
+        if _core_snapshot(state) != _core_snapshot(after):
             result['issues'].append('reconciliation_state_changed_during_audit')
-        if result['issues']:result['status'] = 'review_required'
+        if result['issues']:
+            result['status'] = 'review_required'
         result['state_sha256'] = hashlib.sha256(raw).hexdigest()
-        result['configuration_sha256'] = hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, APIError, TransportError):
+        result['configuration_sha256'] = hashlib.sha256(config_bytes).hexdigest()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, APIError, TransportError):
         result = {'status': 'review_required', 'issues': ['reconciliation_unavailable']}
     result['started_at'] = now.isoformat()
     result['as_of'] = datetime.now(timezone.utc).isoformat()
@@ -182,11 +214,12 @@ def audit(directory, config, client=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', choices=('paper_ai_v1', 'paper_v1'), default='paper_ai_v1')
-    args = parser.parse_args();root = Path(__file__).resolve().parents[2]
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[2]
     try:
-        config = json.loads((root/'configs'/f'{args.config}.json').read_bytes())
+        config = decode_object((root/'configs'/f'{args.config}.json').read_bytes())
         result = audit(root/'data/telemetry'/args.config, config)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         result = {'status': 'review_required', 'issues': ['configuration_unavailable']}
     print(json.dumps(result, indent=2))
     return 2 if result['status'] == 'review_required' else 0
