@@ -216,7 +216,8 @@ def audit_cache(root=ROOT):
                                     usecols=['timestamp'] if timeframe == '1Min' else ['timestamp', 'close'])
     minute_index = _bar_timestamps(frames['1Min'])
     daily = frames['1Day']
-    daily.index = _bar_timestamps(daily).tz_convert(NY).tz_localize(None).normalize()
+    # Preserve the local clock so diagnose can reject any 1Day bar off midnight.
+    daily.index = _bar_timestamps(daily).tz_convert(NY).tz_localize(None)
     reference_path = root/'data/raw/SPY.csv'
     reference_manifest = read_manifest(root/'data/manifest.json')
     _check_manifest(reference_manifest)

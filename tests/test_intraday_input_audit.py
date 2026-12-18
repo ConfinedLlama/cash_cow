@@ -75,14 +75,16 @@ def test_missing_intervals_preserve_separate_runs_and_calendar_boundaries():
     assert sum(x['minutes'] for x in intervals) == result['missing_regular_minutes']
 
 
-def write_cache(tmp_path):
+def write_cache(tmp_path, *, daily_timestamps=None):
     minutes, daily, reference = inputs()
+    if daily_timestamps is None:
+        daily_timestamps = daily.index.tz_localize('America/New_York')
     raw = tmp_path/'data/raw/intraday'
     raw.mkdir(parents=True)
     paths = []
     for timeframe in ('1Min', '1Day'):
         frame = pd.DataFrame({'timestamp': minutes}) if timeframe == '1Min' else pd.DataFrame({
-            'timestamp': daily.index.tz_localize('America/New_York'), 'close': daily.to_numpy()})
+            'timestamp': daily_timestamps, 'close': daily.to_numpy()})
         path = raw/f'alpaca_SPY_{timeframe}_2016-01-01_2025-01-01.csv.gz'
         frame.to_csv(path, index=False, compression='gzip')
         path.with_suffix('.manifest.json').write_text(json.dumps({
@@ -193,6 +195,30 @@ def test_manifest_roles_and_counts_are_checked_before_calendar_work(tmp_path, ki
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match='provenance'):
         audit_cache(tmp_path)
+
+
+@pytest.mark.parametrize('timestamp', [
+    '2022-11-23T21:00:00.000000000Z',  # Session close, same local date.
+    '2022-11-23T05:00:00.000000001Z',  # One nanosecond past midnight.
+    '2022-07-15T05:00:00.000000000Z',  # 01:00 during daylight saving time.
+])
+def test_cli_rejects_daily_bars_away_from_new_york_midnight(tmp_path, timestamp):
+    write_cache(tmp_path, daily_timestamps=[timestamp, '2022-11-25T05:00:00.000000000Z'])
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    assert json.loads(result.stdout) == {
+        'status': 'review_required', 'issues': ['invalid_or_unreadable_input_evidence']}
+
+
+def test_cli_recognizes_new_york_midnight_in_both_utc_offsets(tmp_path):
+    write_cache(tmp_path, daily_timestamps=['2022-07-15T04:00:00Z', '2022-11-25T05:00:00Z'])
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    report = json.loads(result.stdout)
+    # The first daily bar has moved to July. Only November 25 still has a reference.
+    assert report['compared_daily_sessions'] == 1
+    assert '2022-07-15' not in report['missing_daily_sessions']
+    assert '2022-11-23' in report['missing_daily_sessions']
 
 
 def test_cli_rejects_reference_drift_against_original_manifest(tmp_path):
