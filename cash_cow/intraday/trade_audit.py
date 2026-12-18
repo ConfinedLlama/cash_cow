@@ -4,13 +4,14 @@ from collections import Counter
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
-from cash_cow.data import sha256
 from .input_audit import _unique_fields
 
 # pandas can silently discard digits beyond nanoseconds, moving a request
@@ -89,11 +90,31 @@ def summarize_response(body, start, end):
                                         if tape is None)}
 
 
+def read_evidence(path, seen=None):
+    """Read regular, distinct source files without following a final symlink."""
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Invalid probe source file')
+    with open(path, 'rb', opener=opener) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Invalid probe source file')
+        if seen is not None:
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                raise ValueError('Duplicate probe source file')
+            seen.add(identity)
+        return stream.read()
+
+
 def audit_snapshot(manifest_path, now=None):
     """Verify private response hashes and request metadata without networking."""
     manifest_path = Path(manifest_path)
     now = pd.Timestamp.now(tz='UTC') if now is None else _instant(now)
-    manifest_raw = manifest_path.read_bytes()
+    identities = set()
+    manifest_raw = read_evidence(manifest_path, identities)
     manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
     manifest = json.loads(manifest_raw, object_pairs_hook=_unique_fields)
     if (manifest['endpoint'] != 'https://data.alpaca.markets/v2/stocks/trades'
@@ -121,7 +142,7 @@ def audit_snapshot(manifest_path, now=None):
     results, response_hashes = [], {}
     for probe in probes:
         path = manifest_path.parent/probe['response_file']
-        response_raw = path.read_bytes()
+        response_raw = read_evidence(path, identities)
         digest = hashlib.sha256(response_raw).hexdigest()
         if digest != probe['response_sha256']:
             raise ValueError('Probe response hash mismatch')
@@ -130,10 +151,11 @@ def audit_snapshot(manifest_path, now=None):
         summary = summarize_response(body, probe['start'], probe['end_exclusive'])
         results.append({'start': probe['start'], 'end_exclusive': probe['end_exclusive'],
                         'response_sha256': probe['response_sha256'], **summary})
-    if (sha256(manifest_path) != manifest_hash
-            or any(sha256(path) != digest for path, digest in response_hashes.items())):
-        raise ValueError('Probe evidence changed during audit')
-    return {'audit_version': '1.2', 'manifest_sha256': manifest_hash, 'probes': results,
+    identities = set()
+    for path, digest in {manifest_path: manifest_hash, **response_hashes}.items():
+        if hashlib.sha256(read_evidence(path, identities)).hexdigest() != digest:
+            raise ValueError('Probe evidence changed during audit')
+    return {'audit_version': '1.3', 'manifest_sha256': manifest_hash, 'probes': results,
             'limits': 'Returned records from one provider only. Empty responses do not prove a halt '
                       'or absence of trading. Partial responses are lower bounds. No OHLC reconstruction, '
                       'bar eligibility classification, source repair or permission to run a strategy. '

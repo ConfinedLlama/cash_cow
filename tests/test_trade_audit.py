@@ -258,7 +258,7 @@ def test_cli_rejects_ambiguous_evidence_even_when_hashes_match(tmp_path, target,
     {'response_file': 'manifest.json'}, {'response_file': 'a\x00b'},
 ])
 def test_check_all_probe_requests_before_reading_any_response(tmp_path, monkeypatch, invalid):
-    from pathlib import Path
+    from cash_cow.intraday import trade_audit
 
     meta = tmp_path/'manifest.json'
     valid = {'start': START, 'end_exclusive': END, 'response_file': 'first.json',
@@ -266,13 +266,13 @@ def test_check_all_probe_requests_before_reading_any_response(tmp_path, monkeypa
     bad = {**valid, 'response_file': 'second.json', **invalid}
     meta.write_text(json.dumps({'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
                                'symbol': 'SPY', 'feed': 'sip', 'probes': [valid, bad]}))
-    original = Path.read_bytes
+    original = trade_audit.read_evidence
 
-    def manifest_only(path):
+    def manifest_only(path, seen):
         assert path == meta, 'Opened a response before validating the whole manifest'
-        return original(path)
+        return original(path, seen)
 
-    monkeypatch.setattr(Path, 'read_bytes', manifest_only)
+    monkeypatch.setattr(trade_audit, 'read_evidence', manifest_only)
     with pytest.raises(ValueError):
         audit_snapshot(meta, now='2026-01-02T00:00:00Z')
 
@@ -285,3 +285,39 @@ def test_valid_probe_with_offset_and_nanoseconds_keeps_all_trades_in_half_open_i
     assert summarize_response(body, start, END)['returned_records'] == 2
     with pytest.raises(ValueError):
         summarize_response(body, start, last['t'])
+
+
+@pytest.mark.parametrize('source', ['manifest', 'response', 'alias', 'distinct'])
+def test_cli_requires_distinct_regular_probe_files(tmp_path, source):
+    import subprocess
+    import sys
+
+    path = tmp_path/'response.json'
+    path.write_text(json.dumps(response()))
+    probe = {'start': START, 'end_exclusive': END, 'response_file': path.name,
+             'response_sha256': sha256(path), 'http_status': 200,
+             'observed_at': '2023-06-06T00:00:00Z'}
+    probes = [probe]
+    if source in {'alias', 'distinct'}:
+        second = tmp_path/'retry.json'
+        if source == 'alias':
+            second.hardlink_to(path)
+        else:
+            second.write_bytes(path.read_bytes())
+        probes.append(dict(probe, response_file=second.name, observed_at='2023-06-06T00:10:00Z'))
+    manifest = tmp_path/'manifest.json'
+    manifest.write_text(json.dumps({'endpoint': 'https://data.alpaca.markets/v2/stocks/trades',
+                                    'symbol': 'SPY', 'feed': 'sip', 'probes': probes}))
+    if source in {'manifest', 'response'}:
+        target = manifest if source == 'manifest' else path
+        stored = target.rename(tmp_path/'private-original.json')
+        target.symlink_to(stored)
+    result = subprocess.run([sys.executable, '-B', '-m', 'cash_cow.intraday.trade_audit', str(manifest)],
+                            capture_output=True, text=True, timeout=15)
+    assert not result.stderr and str(tmp_path) not in result.stdout
+    if source == 'distinct':
+        # Independent retrievals can be byte-identical, especially empty responses.
+        assert result.returncode == 0 and len(json.loads(result.stdout)['probes']) == 2
+    else:
+        assert result.returncode == 2
+        assert json.loads(result.stdout)['issues'] == ['invalid_or_unreadable_probe_evidence']
