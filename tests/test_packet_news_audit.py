@@ -144,3 +144,44 @@ def test_ambiguous_article_identifiers_are_rejected_by_both_readers(tmp_path, id
     packet(tmp_path, [story(tmp_path, identity)])
     assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
     assert audit_news(tmp_path/'news', NOW)['errors']['missing_article_id'] == 1
+
+
+@pytest.mark.parametrize('case', ['future_update', 'reversed', 'inexact_local', 'too_precise', 'ok'])
+def test_provider_nanoseconds_checked_before_projecting_the_saved_news(tmp_path, case):
+    row = story(tmp_path, 17)
+    folder = tmp_path/'news'
+    path = next(folder.glob('*.json'))
+    record = json.loads(path.read_bytes())
+    meta = record['metadata']
+    if case == 'future_update':
+        meta['updated_at'] = '2024-05-06T14:00:00.000000001Z'
+    elif case == 'inexact_local':
+        record['first_observed_at'] = '2024-05-06T14:00:00.000000001Z'
+    elif case == 'too_precise':
+        meta['created_at'] = '2024-05-06T12:00:00.0000000001Z'
+    else:
+        meta['created_at'] = '2024-05-06T08:00:00.000000002-04:00'
+        meta['updated_at'] = '2024-05-06T12:00:00.000000001Z' if case == 'reversed' else (
+            '2024-05-06T12:00:00.000000003Z')
+        row['updated_at'] = row['published_at']
+    digest = sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
+    record['sha256'] = digest
+    path.unlink()
+    (folder/f'{digest}.json').write_text(json.dumps(record))
+    packet(tmp_path, [row])
+    summary = audit_news(folder, NOW)
+    if case == 'ok':
+        assert cli(tmp_path, 0)['counts']['matched_items'] == 1
+        assert summary['max_revision_observation_delay_seconds'] == 7200 - 3e-9
+    else:
+        assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
+        assert summary['valid_revisions'] == 0
+
+
+def test_packet_time_must_be_exactly_representable(tmp_path):
+    packet(tmp_path, [story(tmp_path, 1)])
+    path = tmp_path/'ai_decisions'/'fixture.json'
+    record = json.loads(path.read_bytes())
+    record['context']['as_of'] = '2024-05-06T14:00:00.000000001Z'
+    path.write_text(json.dumps(record))
+    assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}

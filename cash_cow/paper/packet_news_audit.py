@@ -7,7 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from .client import iso, timestamp
+from cash_cow.packet_research.clocks import provider_timestamp, timestamp
+from .client import iso
 from .news_evidence import decode, read, valid_id
 
 
@@ -26,14 +27,15 @@ def revision(path, record, now):
     sha = hashlib.sha256(json.dumps(meta, sort_keys=True, allow_nan=False).encode()).hexdigest()
     if sha != record['sha256'] or sha != path.stem:
         raise ValueError('invalid_revision')
-    published, updated = timestamp(meta['created_at']), timestamp(meta['updated_at'])
+    published = provider_timestamp(meta['created_at'])
+    updated = provider_timestamp(meta['updated_at'])
     observed = timestamp(record['first_observed_at'])
-    if not published <= updated <= observed <= now or not valid_id(meta['id']):
+    if not published <= updated <= (observed, 0) or observed > now or not valid_id(meta['id']):
         raise ValueError('invalid_news_history')
-    # Match the projection in the frozen advisor, including its display limits.
+    # Only the saved display fields in the frozen advisor lose sub-microsecond digits.
     item = dict(id=str(meta['id']), headline=str(meta.get('headline', ''))[:350],
-                source=str(meta.get('source', ''))[:80], published_at=iso(published),
-                updated_at=iso(updated), first_observed_at=iso(observed))
+                source=str(meta.get('source', ''))[:80], published_at=iso(published[0]),
+                updated_at=iso(updated[0]), first_observed_at=iso(observed))
     return published, observed, item
 
 
@@ -43,8 +45,8 @@ def inspect_packet(context, revisions, publications, now, counts, errors, unique
     if at > now or not isinstance(items, list):
         raise ValueError('invalid_packet')
     # Restrict by publication time, then by observation, before deduplicating.
-    lo = bisect_left(publications, at - timedelta(hours=4))
-    hi = bisect_right(publications, at)
+    lo = bisect_left(publications, (at - timedelta(hours=4), 0))
+    hi = bisect_right(publications, (at, 0))
     latest = {}
     for _, seen, row in revisions[lo:hi]:
         if seen > at:

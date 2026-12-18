@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .client import timestamp
+from cash_cow.packet_research.clocks import provider_timestamp, timestamp
 from .news_evidence import decode, read, valid_id
 
 
@@ -44,9 +44,9 @@ def audit_news(directory, as_of=None):
             if record['sha256'] != digest or path.stem != digest:
                 errors['revision_hash_mismatch'] += 1
                 continue
-            published = timestamp(metadata['created_at'])
-            updated = timestamp(metadata['updated_at'])
-            if published > observed or updated > observed or updated < published:
+            published = provider_timestamp(metadata['created_at'])
+            updated = provider_timestamp(metadata['updated_at'])
+            if not published <= updated <= (observed, 0):
                 errors['invalid_causal_timestamps'] += 1
                 continue
             if not valid_id(metadata.get('id')):
@@ -55,7 +55,7 @@ def audit_news(directory, as_of=None):
             revisions[str(metadata['id'])] += 1
             days[observed.astimezone(timezone.utc).date().isoformat()] += 1
             observed_times.append(observed)
-            delays.append((observed-updated).total_seconds())
+            delays.append((observed - updated[0]).total_seconds() - updated[1] / 1e9)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
             errors['unreadable_or_invalid_record'] += 1
     if not observed_times:
