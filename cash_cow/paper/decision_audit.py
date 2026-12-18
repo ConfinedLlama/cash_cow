@@ -16,6 +16,10 @@ from cash_cow.packet_research.clocks import provider_timestamp, timestamp
 
 from .ai import validate_proposal
 
+# DecisionProvider hashes PROMPT alone, including the final newline. Pin the
+# original digest so a later writer cannot silently redefine the closed trial.
+V1_PROMPT_SHA256 = 'b109c3be22c5752923b9490171d589c9b47c4705d575c094a078aa303d826de6'
+
 
 def decode(raw):
     # Preserve numeric values for the field checks below. A malformed position
@@ -27,6 +31,35 @@ def decode(raw):
         return result
 
     return json.loads(raw, object_pairs_hook=unique_fields)
+
+
+def check_provenance(record, config, errors):
+    """Compare every v1 attempt against the fields declared by its configuration."""
+    ai, context = config['ai'], record['context']
+    # A full advisor configuration requires all fields. Reduced offline
+    # configurations can still check the identity fields they supply.
+    advisor_configured = 'enabled' in ai
+    if advisor_configured or 'model' in ai or 'model' in record:
+        model = ai.get('model')
+        if not isinstance(model, str) or not model.strip() or record.get('model') != model:
+            errors['decision_model_mismatch'] += 1
+    if advisor_configured or 'model' in ai or 'prompt_sha256' in record:
+        if record.get('prompt_sha256') != V1_PROMPT_SHA256:
+            errors['decision_prompt_mismatch'] += 1
+    if advisor_configured or 'symbol' in config:
+        if config.get('symbol') != 'SPY' or context.get('symbol') != 'SPY':
+            errors['packet_symbol_mismatch'] += 1
+    if advisor_configured or 'feed' in config:
+        feed = config.get('feed')
+        if not isinstance(feed, str) or not feed.strip() or context.get('feed') != feed:
+            errors['packet_feed_mismatch'] += 1
+    if advisor_configured or 'capital' in config:
+        capital = config.get('capital')
+        limit = context.get('capital_limit')
+        if (type(capital) not in (int, float) or capital <= 0
+                or (type(capital) is float and not math.isfinite(capital))
+                or type(limit) not in (int, float) or limit != capital):
+            errors['packet_capital_mismatch'] += 1
 
 
 def audit(directory, config, now=None):
@@ -93,6 +126,8 @@ def audit(directory, config, now=None):
             sessions.setdefault(day, Counter())[status] += 1
             # Keep failed/pending records in the denominator; never repair them.
             records[slot] = record
+            if config['version'] == 'paper_ai_v1':
+                check_provenance(record, config, errors)
             attempt = usage.get(day, {}).get(slot)
             if not isinstance(attempt, dict) or attempt.get('status') != status:
                 errors['decision_usage_mismatch'] += 1
@@ -222,7 +257,11 @@ def audit(directory, config, now=None):
         'diagnostic_attempts': diagnostic_attempts,
         'reported_tokens_all_attempts': dict(tokens), 'errors': dict(errors),
         'manifest_sha256': hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
-        'limits': 'Private files read separately, not an atomic snapshot. Retry audit if concurrently written. Counts are not fills, profitability, confidence calibration, news completeness, or evidence that a citation caused a decision. Token fields may overlap and are not dollar costs. No raw packet text, identifiers, or credentials emitted.',
+        'limits': ('Saved model and prompt metadata cannot authenticate provider execution or the full request. '
+                   'Private files read separately, not an atomic snapshot. Retry audit if concurrently written. '
+                   'Counts are not fills, profitability, confidence calibration, news completeness, or evidence '
+                   'that a citation caused a decision. Token fields may overlap and are not dollar costs. '
+                   'No raw packet text, identifiers, or credentials emitted.'),
     }
 
 
@@ -231,8 +270,15 @@ def main():
     parser.add_argument('--config', choices=('paper_ai_v1',), default='paper_ai_v1')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    config = json.loads((root / 'configs' / (args.config+'.json')).read_text())
-    result = audit(root / 'data/telemetry' / args.config, config)
+    try:
+        config = decode((root / 'configs' / (args.config+'.json')).read_bytes())
+        if (not isinstance(config, dict) or config.get('version') != args.config
+                or not isinstance(config.get('ai'), dict)):
+            raise ValueError()
+    except (OSError, ValueError, RecursionError):
+        result = {'status': 'review_required', 'errors': {'invalid_decision_config': 1}}
+    else:
+        result = audit(root / 'data/telemetry' / args.config, config)
     print(json.dumps(result, indent=2))
     raise SystemExit(2 if result['errors'] else 0)
 

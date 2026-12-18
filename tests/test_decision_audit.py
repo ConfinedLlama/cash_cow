@@ -19,7 +19,7 @@ def fixture(folder, status='completed'):
     (folder/'ai_decisions').mkdir()
     observed = NOW-timedelta(minutes=1)
     context = {'as_of': observed.isoformat(), 'session_date': '2026-11-05',
-               'features': {'bar': '2026-11-05T15:54:00Z'}, 'position_qty': 0.0,
+               'features': {'bar': '2026-11-05T15:54:00Z'}, 'position_qty': 0.0, 'capital_limit': 2000,
                'news': [{'id': 'private-news', 'headline': 'private-headline',
                          'published_at': observed.isoformat(), 'updated_at': observed.isoformat(),
                          'first_observed_at': observed.isoformat()}],
@@ -365,3 +365,104 @@ def test_cli_refuses_duplicate_fields_without_echoing_evidence(tmp_path, source)
     assert not result.stderr and 'private-' not in result.stdout and slot not in result.stdout
     assert json.loads(result.stdout)['status'] == 'review_required'
     assert path.read_text() == raw
+
+
+def provenance_fixture(root, status='completed'):
+    """Match the identity fields saved by DecisionProvider before dispatch."""
+    from cash_cow.paper.ai import PROMPT
+
+    directory, slot = cli_fixture(root)
+    config = dict(CONFIG, symbol='SPY', feed='iex', capital=2000.0,
+                  ai=dict(CONFIG['ai'], enabled=True, model='private-model'))
+    write(root/'configs/paper_ai_v1.json', config)
+    path = directory/'ai_decisions'/f'{slot}.json'
+    record = json.loads(path.read_bytes())
+    record.update(status=status, model=config['ai']['model'],
+                  prompt_sha256=hashlib.sha256(PROMPT.encode()).hexdigest())
+    record['context'].update(symbol='SPY', feed=config['feed'], capital_limit=config['capital'])
+    if status != 'completed':
+        del record['received_at'], record['proposal']
+        ledger = directory/'ai_subscription_usage.json'
+        attempts = json.loads(ledger.read_bytes())
+        attempts['2026-11-05'][slot] = {'status': status}
+        write(ledger, attempts)
+        (directory/'events.jsonl').write_text('')
+    write(path, record)
+    return path, record
+
+
+@pytest.mark.parametrize('status,field,replacement,issue', [
+    ('completed', 'model', 'private-other', 'decision_model_mismatch'),
+    ('failed', 'model', None, 'decision_model_mismatch'),
+    ('completed', 'prompt_sha256', 'a'*64, 'decision_prompt_mismatch'),
+    ('pending', 'prompt_sha256', None, 'decision_prompt_mismatch'),
+    ('failed', 'symbol', 'private-other', 'packet_symbol_mismatch'),
+    ('pending', 'feed', None, 'packet_feed_mismatch'),
+    ('completed', 'capital_limit', 2000.01, 'packet_capital_mismatch'),
+    ('completed', 'capital_limit', '2000', 'packet_capital_mismatch'),
+])
+def test_cli_rejects_changed_or_missing_decision_provenance(tmp_path, status, field, replacement, issue):
+    path, record = provenance_fixture(tmp_path, status)
+    target = record if field in ('model', 'prompt_sha256') else record['context']
+    if replacement is None:
+        del target[field]
+    else:
+        target[field] = replacement
+    write(path, record)
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    assert 'private-' not in result.stdout and path.stem not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == {issue: 1}
+    assert report['decision_statuses'] == {status: 1}
+    assert report['unique_records'] == 1 and report['preflight_attempts'] == 1
+    assert report['completed_actions'] == ({'HOLD': 1} if status == 'completed' else {})
+    assert report['proposal_events'] == (3 if status == 'completed' else 0)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+
+
+def test_cli_accepts_exact_writer_prompt_and_configured_identity(tmp_path):
+    path, record = provenance_fixture(tmp_path)
+    result = run_cli(tmp_path)
+    assert result.returncode == 0 and not result.stderr
+    assert json.loads(result.stdout)['status'] == 'integrity_checks_passed'
+    assert all(value not in result.stdout for value in ('private-', path.stem, record['prompt_sha256']))
+
+
+def test_cli_rejects_duplicate_config_model_even_when_last_value_matches(tmp_path):
+    provenance_fixture(tmp_path)
+    path = tmp_path/'configs/paper_ai_v1.json'
+    raw = path.read_text().replace('"model":', '"model": "private-shadow", "model":')
+    path.write_text(raw)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout)['errors'] == {'invalid_decision_config': 1}
+    assert 'private-' not in result.stdout and path.read_text() == raw
+
+
+@pytest.mark.parametrize('key,value', [('version', 'paper_ai_v2'), ('ai', None)])
+def test_cli_refuses_unusable_identity_config(tmp_path, key, value):
+    provenance_fixture(tmp_path)
+    path = tmp_path/'configs/paper_ai_v1.json'
+    config = json.loads(path.read_bytes())
+    config[key] = value
+    write(path, config)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout)['errors'] == {'invalid_decision_config': 1}
+    assert 'private-' not in result.stdout
+
+
+def test_cli_missing_model_in_enabled_config_cannot_disable_identity_checks(tmp_path):
+    path, record = provenance_fixture(tmp_path)
+    config_path = tmp_path/'configs/paper_ai_v1.json'
+    config = json.loads(config_path.read_bytes())
+    del config['ai']['model'], record['model'], record['prompt_sha256']
+    write(config_path, config)
+    write(path, record)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    report = json.loads(result.stdout)
+    assert report['errors'] == {'decision_model_mismatch': 1, 'decision_prompt_mismatch': 1}
+    assert report['unique_records'] == 1
