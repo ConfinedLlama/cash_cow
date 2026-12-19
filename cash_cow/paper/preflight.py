@@ -4,13 +4,25 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import stat
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+from ..evidence_json import decode_object
 from . import broker_audit, decision_audit, health, readiness
 from .ai import require_model_preflight
 from .client import PaperClient, timestamp
+from .runner import validate_config
 
 NY = ZoneInfo('America/New_York')
+
+
+def _subscription_limit(config):
+    ai = config['ai']
+    limit = ai['daily_request_limit']
+    if ai['backend'] != 'codex_subscription' or type(limit) is not int or not 1 <= limit <= 80:
+        raise ValueError('invalid_subscription_limit')
+    return limit
 
 
 def local_allowance(decisions, config, now):
@@ -19,9 +31,7 @@ def local_allowance(decisions, config, now):
     result = {'status': 'unverified', 'session_date': day, 'used': None,
               'limit': None, 'remaining': None}
     try:
-        cfg = config['ai']; limit = cfg['daily_request_limit']
-        if cfg['backend'] != 'codex_subscription' or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 80:
-            return result
+        limit = _subscription_limit(config)
         if decisions['status'] != 'integrity_checks_passed' or decisions['errors'] != {}:
             return result
         if not 0 <= (now-timestamp(decisions['as_of'])).total_seconds() <= 120:
@@ -119,10 +129,56 @@ def summarize(local, broker, telemetry, clock, model_matches, started_at, now, a
                       'No order submission, state repair, strategy changes or service restart.'}
 
 
+class _Snapshot(NamedTuple):
+    raw: bytes
+    identity: tuple[int, ...]
+
+
+def _file_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('invalid_preflight_file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _snapshot(path):
+    """Compare both bytes and file identity to catch rewrites and replacements."""
+    before = _file_identity(path)
+    raw = path.read_bytes()
+    if _file_identity(path) != before:
+        raise ValueError('preflight_input_changed')
+    return _Snapshot(raw, before)
+
+
+def _unchanged(path, snapshot):
+    try:
+        return _snapshot(path) == snapshot
+    except (OSError, ValueError):
+        return False
+
+
 def inspect(root, *, client=None):
-    root = Path(root); directory = root/'data/telemetry/paper_ai_v1'
+    root = Path(root)
+    directory = root / 'data/telemetry/paper_ai_v1'
+    config_path = root / 'configs/paper_ai_v1.json'
+    proof_path = directory / 'model_preflight.json'
     started = datetime.now(timezone.utc)
-    cfg = json.loads((root/'configs/paper_ai_v1.json').read_text())
+    try:
+        config_snapshot = _snapshot(config_path)
+        cfg = decode_object(config_snapshot.raw.decode('utf-8'))
+        validate_config(cfg)
+        if cfg['version'] != 'paper_ai_v1' or cfg['ai']['enabled'] is not True:
+            raise ValueError('invalid_preflight_config')
+        _subscription_limit(cfg)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return {'status': 'attention_required', 'issues': ['configuration_unavailable']}
+
+    try:
+        proof = _snapshot(proof_path)
+        decode_object(proof.raw.decode('utf-8'))
+    except (OSError, ValueError, RecursionError):
+        proof = None
+
     client = client or PaperClient()
     # Keep failure labels fixed. Never emit exception bodies with raw accounts
     # or credentials, and continue independent checks after one failure.
@@ -136,11 +192,17 @@ def inspect(root, *, client=None):
     telemetry = checked(lambda: health.audit(directory))
     decisions = checked(lambda: decision_audit.audit(directory, cfg))
     clock = checked(client.clock)
+    # The frozen activation check reads this file independently. Bind its
+    # source/config fingerprint validation to the strictly decoded proof.
+    model_matches = False
     try:
-        require_model_preflight(cfg, directory)
-        model_matches = True
-    except (OSError, ValueError, KeyError, TypeError):
+        if proof is not None and _file_identity(proof_path) == proof.identity:
+            require_model_preflight(cfg, directory)
+            model_matches = _unchanged(proof_path, proof)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         model_matches = False
+    if not _unchanged(config_path, config_snapshot):
+        return {'status': 'attention_required', 'issues': ['configuration_changed_during_preflight']}
     finished = datetime.now(timezone.utc)
     allowance = local_allowance(decisions, cfg, finished)
     return summarize(local, broker, telemetry, clock, model_matches, started, finished, allowance)
