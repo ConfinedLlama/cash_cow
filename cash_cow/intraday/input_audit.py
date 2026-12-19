@@ -3,6 +3,8 @@
 Report all calendar gaps and close discrepancies without repairing prices,
 changing the frozen validator, fetching data or evaluating strategies.
 """
+import csv
+import gzip
 import hashlib
 import io
 import json
@@ -171,6 +173,25 @@ def verify_bindings(root, baseline):
         raise ValueError('Historical evidence changed during analysis')
 
 
+def _check_records(content, compressed):
+    """Check the original CSV layout before pandas drops unselected columns."""
+    stream = io.BytesIO(content)
+    if compressed:
+        stream = gzip.GzipFile(fileobj=stream)
+    try:
+        with io.TextIOWrapper(stream, encoding='utf-8-sig', newline='') as text:
+            rows = csv.reader(text, strict=True)
+            header = next(rows, [])
+            width = len(header)
+            if not width or len(set(header)) != width or any('\x00' in key for key in header):
+                raise ValueError('Ambiguous cached CSV header')
+            for row in rows:
+                if len(row) != width or any('\x00' in field for field in row):
+                    raise ValueError('Malformed cached CSV row')
+    except csv.Error:
+        raise ValueError('Invalid cached CSV syntax') from None
+
+
 def audit_cache(root=ROOT):
     """Verify immutable download hashes before reading the fixed v4 cache."""
     raw = root/'data/raw/intraday'
@@ -197,12 +218,7 @@ def audit_cache(root=ROOT):
         if digest != expected:
             raise ValueError('Cached input hash mismatch')
         sources[str(path.relative_to(root))] = digest
-        # Read the original header as data before pandas renames duplicate
-        # fields or usecols discards a second timestamp or close column.
-        header = pd.read_csv(io.BytesIO(content), compression=kwargs.get('compression'),
-                             header=None, nrows=1, dtype=str, na_filter=False).iloc[0]
-        if header.duplicated().any():
-            raise ValueError('Ambiguous cached CSV header')
+        _check_records(content, kwargs.get('compression') == 'gzip')
         frame = pd.read_csv(io.BytesIO(content), **kwargs)
         if len(frame) != entry['rows']:
             raise ValueError('Input provenance row count mismatch')
