@@ -281,6 +281,82 @@ def test_cli_checks_terminal_status_even_with_matching_totals(
         assert report["sleeve_cash_usd"] is None and report["ledger_quantity"] is None
 
 
+@pytest.mark.parametrize("entry_id, exit_id, valid", [
+    ("abcdef00-0000-4000-8000-000000000001", "abcdef00-0000-4000-8000-000000000001", False),
+    ("abcdef00-0000-4000-8000-000000000001", "ABCDEF00-0000-4000-8000-000000000001", False),
+    ("abcdef00-0000-4000-8000-000000000001", "abcdef00-0000-4000-8000-000000000002", True),
+    ("PRIVATE_ID", "PRIVATE_ID", False),
+    ("PRIVATE_ID", "PRIVATE_id", True),
+])
+def test_cli_requires_distinct_broker_ids_even_for_a_flat_round_trip(
+    tmp_path, monkeypatch, capsys, entry_id, exit_id, valid
+):
+    state, cfg, account, _, entry = filled_entry()
+    entry["broker"]["id"] = entry_id
+    sale = dict(client_order_id="PRIVATE_EXIT", symbol="SPY", side="sell", type="market",
+                time_in_force="day", qty="2", extended_hours=False)
+    reply = dict(sale, id=exit_id, status="filled", filled_qty="2", filled_avg_price="600")
+    state["orders"]["PRIVATE_EXIT"] = dict(payload=sale, broker=reply)
+    account["cash"] = "100000"
+
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, [])
+    before = journal.read_bytes()
+    code, report = run_cli(capsys)
+    assert journal.read_bytes() == before
+    assert all(value.lower() not in json.dumps(report).lower() for value in (entry_id, exit_id))
+    if valid:
+        assert code == 0 and report["status"] == "reconciliation_checks_passed"
+        assert report["ledger_quantity"] == 0 and report["sleeve_cash_usd"] == 2000
+    else:
+        assert code == 2 and report["status"] == "review_required"
+        assert report["issues"] == ["invalid_reconciliation_input"]
+        assert report["ledger_quantity"] is None and report["sleeve_cash_usd"] is None
+
+
+@pytest.mark.parametrize("field, value", [
+    ("account", " \t"), ("client", ""), ("client", " \t"), ("client", " PRIVATE_ORDER"),
+    ("broker", ""), ("broker", " \t"), ("broker", None), ("broker", 1), ("broker", "PRIVATE_ID "),
+])
+def test_cli_rejects_invalid_identifiers_even_when_references_match(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    state, cfg, account, positions, order = filled_entry()
+    if field == "account":
+        account["id"] = value
+        state["account_fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
+    elif field == "client":
+        state["orders"] = {value: order}
+        order["payload"]["client_order_id"] = order["broker"]["client_order_id"] = value
+    else:
+        order["broker"]["id"] = value
+    configure_cli(tmp_path, monkeypatch, state, cfg, account, positions)
+    code, report = run_cli(capsys)
+    assert code == 2 and report["status"] == "review_required"
+    assert report["issues"] == ["invalid_reconciliation_input"]
+    assert report["ledger_quantity"] is None and report["sleeve_cash_usd"] is None
+
+
+@pytest.mark.parametrize("status, price", [
+    ("canceled", "600"), ("expired", "600"), ("rejected", "600"),
+    ("canceled", False), ("canceled", "0"), ("canceled", "missing"),
+])
+def test_cli_zero_fills_have_no_average_price(tmp_path, monkeypatch, capsys, status, price):
+    state, cfg, account, _, order = filled_entry()
+    order["broker"].update(status=status, filled_qty="0", filled_avg_price=price)
+    if price == "missing":
+        del order["broker"]["filled_avg_price"]
+    account["cash"] = "100000"
+    configure_cli(tmp_path, monkeypatch, state, cfg, account, [])
+    code, report = run_cli(capsys)
+    if price == "missing":
+        assert code == 0 and report["status"] == "reconciliation_checks_passed"
+        assert report["modeled_cost_usd"] == 0
+    else:
+        assert code == 2 and report["status"] == "review_required"
+        assert report["issues"] == ["invalid_reconciliation_input"]
+        assert report["ledger_quantity"] is None and report["modeled_cost_usd"] is None
+
+
 @pytest.fixture
 def filled_cli(tmp_path, monkeypatch):
     state, cfg, account, positions, _ = filled_entry()

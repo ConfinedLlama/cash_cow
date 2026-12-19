@@ -10,6 +10,7 @@ import math
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from uuid import UUID
 
 from ..evidence_json import decode_object
 from .client import APIError, PaperClient, TransportError
@@ -25,6 +26,21 @@ def finite(value):
     if not math.isfinite(result):
         raise ValueError('invalid_number')
     return result
+
+
+def _identifier(value):
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError('invalid_identifier')
+    return value
+
+
+def _broker_identity(value):
+    # Compare UUIDs by value while keeping opaque identifiers case-sensitive.
+    identifier = _identifier(value)
+    try:
+        return UUID(identifier)
+    except ValueError:
+        return identifier
 
 
 def _core_snapshot(state):
@@ -80,6 +96,8 @@ def _execution_issues(payload, broker):
             raise ValueError('invalid_price')
         if buy and price > limit:
             issues.append('average_fill_above_buy_limit')
+    elif broker.get('filled_avg_price') is not None:
+        raise ValueError('price_without_fill')
     return issues
 
 
@@ -96,9 +114,8 @@ def assess(state, config, account, positions, open_orders):
             raise ValueError('config')
         if not isinstance(state, dict) or not isinstance(state['orders'], dict):
             raise ValueError('state')
-        if not isinstance(account['id'], str) or not account['id']:
-            raise ValueError('account')
-        result['identity_matches'] = hashlib.sha256(account['id'].encode()).hexdigest() == state['account_fingerprint']
+        account_id = _identifier(account['id'])
+        result['identity_matches'] = hashlib.sha256(account_id.encode()).hexdigest() == state['account_fingerprint']
         if not result['identity_matches']:
             issues.append('account_identity_mismatch')
         if account['status'] != 'ACTIVE' or any(
@@ -117,7 +134,9 @@ def assess(state, config, account, positions, open_orders):
         if len(open_orders) >= 500:
             issues.append('open_inventory_may_be_truncated')
         pending = 0
+        broker_ids = set()
         for cid, order in state['orders'].items():
+            _identifier(cid)
             payload = order['payload']
             if (payload['client_order_id'] != cid or payload['symbol'] != 'SPY'
                     or payload['side'] not in {'buy', 'sell'} or payload['type'] not in {'market', 'limit'}
@@ -131,6 +150,13 @@ def assess(state, config, account, positions, open_orders):
                 raise ValueError('invalid_order')
             if any(broker.get(k) != payload[k] for k in ('client_order_id', 'symbol', 'side', 'type', 'time_in_force')):
                 raise ValueError('intent_response_mismatch')
+            # Older snapshots can omit the broker ID. When present, it must
+            # identify one order only, even if the fills net to zero.
+            if 'id' in broker:
+                broker_id = _broker_identity(broker['id'])
+                if broker_id in broker_ids:
+                    raise ValueError('duplicate_broker_id')
+                broker_ids.add(broker_id)
             issues.extend(_execution_issues(payload, broker))
             if not isinstance(broker['status'], str):
                 raise ValueError('invalid_status')
