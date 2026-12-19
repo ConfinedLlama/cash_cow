@@ -9,12 +9,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from .client import timestamp
-from .health import audit as health_audit, valid_day
-
-NY = ZoneInfo('America/New_York')
+from ..evidence_json import decode_object
+from ..packet_research.clocks import timestamp
+from .health import EVENT_EVIDENCE_ISSUES, audit as health_audit, session_bounds, valid_day
 
 
 def calendar_sessions(snapshot, start, count, now):
@@ -32,13 +30,13 @@ def calendar_sessions(snapshot, start, count, now):
             day = row['date']
             if not valid_day(day) or not snapshot['start'] <= day <= snapshot['end'] or (previous and day <= previous):
                 raise ValueError()
-            opened = datetime.fromisoformat(day+'T'+row['open'])
-            closed = datetime.fromisoformat(day+'T'+row['close'])
-            if opened.tzinfo or closed.tzinfo or not opened < closed:
+            opened, possible_closes = session_bounds(day)
+            if row['open'] != opened.strftime('%H:%M') or row['close'] not in possible_closes:
                 raise ValueError()
+            closed = possible_closes[row['close']]
             previous = day
             if day >= start:
-                rows.append((day, opened.replace(tzinfo=NY), closed.replace(tzinfo=NY)))
+                rows.append((day, opened, closed))
         if len(rows) < count:
             raise ValueError()
         return rows[:count]
@@ -57,24 +55,31 @@ def audit(directory, snapshot, start, count=20, now=None):
     try:
         raw = (directory/'state.json').read_bytes()
         state_hash = hashlib.sha256(raw).hexdigest()
-        state = json.loads(raw)
+        state = decode_object(raw)
         sessions = state['sessions']
         if not isinstance(sessions, dict):
             raise ValueError()
         if state_hash != health['source_sha256'].get('state.json'):
             issues.append('state_changed_during_audit')
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         sessions = {}
         issues.append('unreadable_session_state')
-    invalid_events = any(issue in health['issues'] for issue in (
-        'unreadable:events.jsonl', 'malformed_or_future_events',
-        'nonmonotonic_event_times', 'unknown_event_kind',
-    ))
-    if invalid_events:
+    if not EVENT_EVIDENCE_ISSUES.isdisjoint(health['issues']):
         issues.append('event_evidence_requires_review')
     rows = []
     for day, opened, closed in expected:
         reasons = []
+        local = health['sessions'].get(day)
+        coverage = None
+        if not issues and day in sessions:
+            session = sessions[day]
+            try:
+                if timestamp(session['open']) != opened or timestamp(session['close']) != closed:
+                    reasons.append('calendar_interval_mismatch')
+                elif local:
+                    coverage = local['event_coverage']
+            except (ValueError, KeyError, TypeError):
+                local = None
         if now < opened:
             status = 'scheduled'
         elif now < closed:
@@ -84,28 +89,20 @@ def audit(directory, snapshot, start, count=20, now=None):
         elif day not in sessions:
             status = 'missing'
         else:
-            local = health['sessions'].get(day)
-            session = sessions[day]
-            try:
-                if timestamp(session['open']) != opened or timestamp(session['close']) != closed:
-                    reasons.append('calendar_interval_mismatch')
-                if not local:
-                    reasons.append('invalid_local_session')
-                else:
-                    for flag in ('blocked', 'partial_attendance', 'unresolved_at_close'):
-                        if local[flag]:
-                            reasons.append(flag)
-                    if not local['closed']:
-                        reasons.append('close_not_recorded')
-                    if local['event_gaps_over_120_seconds']:
-                        reasons.append('event_gaps')
-                    if local['events'].get('needs_attention'):
-                        reasons.append('operational_errors')
-            except (KeyError, TypeError, ValueError, AttributeError):
+            if not local:
                 reasons.append('invalid_local_session')
+            else:
+                for flag in ('blocked', 'partial_attendance', 'unresolved_at_close'):
+                    if local[flag]:
+                        reasons.append(flag)
+                if not local['closed']:
+                    reasons.append('close_not_recorded')
+                if local['event_gaps_over_120_seconds']:
+                    reasons.append('event_gaps')
+                if local['events'].get('needs_attention'):
+                    reasons.append('operational_errors')
             status = 'incomplete' if reasons else 'no_local_attendance_issue'
-        rows.append({'date': day, 'status': status, 'reasons': reasons,
-                     'event_coverage': health['sessions'].get(day, {}).get('event_coverage')})
+        rows.append({'date': day, 'status': status, 'reasons': reasons, 'event_coverage': coverage})
     try:
         # The standalone CLI must not certify observations from a journal
         # replaced after health read it, even if state.json stayed unchanged.
@@ -144,9 +141,9 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     try:
-        snapshot = json.loads(args.calendar.read_bytes())
+        snapshot = decode_object(args.calendar.read_bytes())
         result = audit(root/'data/telemetry'/args.config, snapshot, args.start, args.sessions)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         print(json.dumps({'status': 'review_required', 'issues': ['invalid_or_unreadable_calendar_or_arguments']}))
         raise SystemExit(2)
     print(json.dumps(result, indent=2))

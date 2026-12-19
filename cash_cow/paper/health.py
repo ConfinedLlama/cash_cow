@@ -5,13 +5,14 @@ Exit 2 means an operational issue requires review, not a command to reset state.
 """
 import argparse
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
 
-from .client import timestamp
-from .runner import TERMINAL
+from ..evidence_json import decode_object
+from ..packet_research.clocks import timestamp
+from .runner import NY, TERMINAL
 
 EVENT_KINDS = {
     'needs_attention', 'flat', 'market_closed', 'warmup', 'stopped',
@@ -19,7 +20,10 @@ EVENT_KINDS = {
     'waiting_for_fill', 'observation', 'ai_waiting_or_unavailable',
     'ai_proposal', 'no_entry', 'entry_blocked', 'holding', 'quote_failure',
 }
-
+EVENT_EVIDENCE_ISSUES = frozenset({
+    'unreadable:events.jsonl', 'malformed_or_future_events',
+    'nonmonotonic_event_times', 'unknown_event_kind',
+})
 
 
 def diagnostic_labels(event):
@@ -30,10 +34,14 @@ def diagnostic_labels(event):
         action = None
     fault = None
     if kind == 'needs_attention':
-        if event.get('error_type') == 'TransportError':fault = 'transport_error'
-        elif event.get('reason') == 'Local/broker clock discrepancy':fault = 'clock_discrepancy'
-        else:fault = 'other_operational_error'
-    elif kind == 'quote_failure':fault = 'quote_failure'
+        if event.get('error_type') == 'TransportError':
+            fault = 'transport_error'
+        elif event.get('reason') == 'Local/broker clock discrepancy':
+            fault = 'clock_discrepancy'
+        else:
+            fault = 'other_operational_error'
+    elif kind == 'quote_failure':
+        fault = 'quote_failure'
     elif kind == 'entry_blocked':
         reason = event.get('reason')
         labels = {'stale_or_unavailable_quote': 'quote_unavailable',
@@ -43,7 +51,8 @@ def diagnostic_labels(event):
                   'entry_cutoff_before_submission': 'entry_cutoff',
                   'asset_unavailable': 'asset_unavailable'}
         fault = labels.get(reason, 'other_entry_block') if isinstance(reason, str) else 'other_entry_block'
-    elif kind == 'submission_uncertain':fault = 'submission_uncertain'
+    elif kind == 'submission_uncertain':
+        fault = 'submission_uncertain'
     elif kind in {'flat', 'waiting_for_cancel', 'order_submitted'} and event.get('reason') == 'monitoring_gap':
         fault = 'monitoring_gap'
     return fault, action
@@ -85,6 +94,47 @@ def age_seconds(value, now):
         return None
 
 
+def session_bounds(day):
+    """Return the SPY open and possible close instants for a New York trading date."""
+    trading_day = date.fromisoformat(day)
+    opened = datetime.combine(trading_day, time(9, 30), NY)
+    closes = {label: datetime.combine(trading_day, time.fromisoformat(label), NY)
+              for label in ('13:00', '16:00')}
+    return opened, closes
+
+
+def _session_interval(day, session, now):
+    """Check the runner's flags and any recorded observation clocks before aggregation."""
+    if not isinstance(session, dict) or any(
+        key in session and not isinstance(session[key], bool)
+        for key in ('closed', 'partial_attendance', 'unresolved_at_close')
+    ):
+        raise ValueError('Invalid session shape')
+    blocked = session.get('blocked')
+    if blocked is not None and (not isinstance(blocked, str) or not blocked.strip()):
+        raise ValueError('Invalid block reason')
+    opened, closed = timestamp(session['open']), timestamp(session['close'])
+    expected_open, possible_closes = session_bounds(day)
+    if opened != expected_open or opened > now or closed not in possible_closes.values():
+        raise ValueError('Invalid session interval')
+    if session.get('closed') and (now < closed or 'partial_attendance' not in session or 'blocked' not in session):
+        raise ValueError('Invalid closed session')
+
+    first_seen = timestamp(session['first_seen']) if 'first_seen' in session else opened
+    if not opened <= first_seen < closed or first_seen > now:
+        raise ValueError('Invalid observation time')
+    if 'first_seen' in session and session.get('partial_attendance') != (first_seen > opened + timedelta(minutes=1)):
+        raise ValueError('Inconsistent attendance flag')
+    if 'monitoring_gap_detected_at' in session:
+        detected = timestamp(session['monitoring_gap_detected_at'])
+        if not blocked or not first_seen <= detected < closed or detected > now:
+            raise ValueError('Inconsistent monitoring gap')
+    if 'closed_recorded_at' in session:
+        if not session.get('closed') or not closed <= timestamp(session['closed_recorded_at']) <= now:
+            raise ValueError('Invalid close observation')
+    return opened, closed
+
+
 def audit(directory, now=None):
     """Return sanitized aggregates; source hashes identify each read, not a transaction."""
     directory = Path(directory)
@@ -112,11 +162,8 @@ def audit(directory, now=None):
         try:
             raw = path.read_bytes()
             hashes[name] = hashlib.sha256(raw).hexdigest()
-            value = json.loads(raw)
-            if not isinstance(value, dict):
-                raise ValueError("Expected object")
-            return value
-        except (OSError, ValueError):
+            return decode_object(raw)
+        except (OSError, ValueError, RecursionError):
             issues.append("unreadable:" + name)
             return {}
 
@@ -150,7 +197,7 @@ def audit(directory, now=None):
         hashes["events.jsonl"] = hashlib.sha256(raw).hexdigest()
         for line in raw.splitlines():
             try:
-                event = json.loads(line)
+                event = decode_object(line)
                 at = timestamp(event["at"])
                 if not isinstance(event["kind"], str) or at > now:
                     raise ValueError("Invalid event")
@@ -160,7 +207,7 @@ def audit(directory, now=None):
                 if kind == 'ai_proposal' and action is None:
                     issues.append('invalid_proposal_action')
                 diagnostics.append((at, kind, fault, action))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 malformed += 1
     except OSError:
         issues.append("unreadable:events.jsonl")
@@ -171,30 +218,20 @@ def audit(directory, now=None):
     events.sort(key=lambda row: row[0])
     diagnostics.sort(key=lambda row: row[0])
 
+    trustworthy_events = EVENT_EVIDENCE_ISSUES.isdisjoint(issues)
     sessions = {}
     for day, session in object_value(state.get("sessions"), 'sessions').items():
         if not valid_day(day):
             issues.append('invalid_session_date')
             continue
         try:
-            if not isinstance(session, dict) or any(
-                key in session and not isinstance(session[key], bool)
-                for key in ('closed', 'partial_attendance', 'unresolved_at_close')
-            ):
-                raise ValueError('Invalid session shape')
-            opened, closed = timestamp(session["open"]), timestamp(session["close"])
-            if closed <= opened or opened > now:
-                raise ValueError("Invalid session interval")
+            opened, closed = _session_interval(day, session, now)
             end = min(closed, now)
             session_times = [at for at, _ in events if opened <= at <= end]
             times = [opened] + session_times + [end]
             gaps = [(b-a).total_seconds() for a,b in zip(times,times[1:])]
             # These are gaps between log events, not measured process downtime or
             # missing price bars. Keep boundary gaps even when no events exist.
-            trustworthy_events = not any(issue in issues for issue in (
-                'unreadable:events.jsonl', 'malformed_or_future_events',
-                'nonmonotonic_event_times', 'unknown_event_kind',
-            ))
             coverage = {
                 'first_event_at': session_times[0].isoformat() if session_times else None,
                 'last_event_at': session_times[-1].isoformat() if session_times else None,
@@ -215,9 +252,10 @@ def audit(directory, now=None):
                 "timeline": session_timeline(diagnostics, opened, end)
                     if trustworthy_events and 'invalid_proposal_action' not in issues else None,
             }
-            if blocked or session.get("partial_attendance") or session.get("unresolved_at_close") or any(g > 120 for g in gaps):
+            if (blocked or session.get("partial_attendance") or session.get("unresolved_at_close")
+                    or (now >= closed and not session.get("closed")) or any(g > 120 for g in gaps)):
                 issues.append("session_requires_coverage_review:" + day)
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             issues.append("invalid_session_interval:" + day)
     raw_orders = state.get('orders')
     orders = object_value(raw_orders, 'orders')

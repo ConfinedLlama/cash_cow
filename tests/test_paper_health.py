@@ -5,6 +5,8 @@ import pytest
 from cash_cow.paper.health import audit
 
 NOW = datetime(2026, 11, 5, 8, tzinfo=timezone.utc)
+OPEN = datetime(2026, 11, 4, 14, 30, tzinfo=timezone.utc)
+CLOSE = OPEN + timedelta(hours=6, minutes=30)
 
 
 def fixture(folder, news_age=0):
@@ -28,7 +30,7 @@ def test_fresh_process_does_not_hide_stale_news_or_mutate_files(tmp_path):
 
 def test_session_endpoints_reveal_missed_open_and_no_invented_returns(tmp_path):
     s=fixture(tmp_path)
-    opened=NOW-timedelta(hours=18); closed=opened+timedelta(hours=6,minutes=30)
+    opened, closed = OPEN, CLOSE
     s['sessions']['2026-11-04']={'open':opened.isoformat(),'close':closed.isoformat(),'closed':True,'partial_attendance':True,'blocked':'monitoring_gap'}
     (tmp_path/'state.json').write_text(json.dumps(s))
     (tmp_path/'events.jsonl').write_text(json.dumps({'at':(opened+timedelta(minutes=42)).isoformat(),'kind':'flat'})+'\n')
@@ -46,7 +48,7 @@ def test_session_endpoints_reveal_missed_open_and_no_invented_returns(tmp_path):
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_no_events_is_missing_coverage_but_corruption_is_unknown(tmp_path, corrupt):
     state = fixture(tmp_path)
-    opened = NOW-timedelta(hours=18)
+    opened = OPEN
     closed = opened+timedelta(hours=3, minutes=30)
     state['sessions']['2026-11-04'] = {'open': opened.isoformat(), 'close': closed.isoformat()}
     (tmp_path/'state.json').write_text(json.dumps(state))
@@ -65,20 +67,23 @@ def test_no_events_is_missing_coverage_but_corruption_is_unknown(tmp_path, corru
 
 def test_ongoing_session_has_no_completed_closing_gap(tmp_path):
     state = fixture(tmp_path)
-    opened = NOW-timedelta(minutes=3)
-    state['sessions']['2026-11-05'] = {'open': opened.isoformat(), 'close': (NOW+timedelta(hours=3)).isoformat()}
+    opened = OPEN.replace(day=5)
+    now = opened + timedelta(minutes=3)
+    state['sessions']['2026-11-05'] = {'open': opened.isoformat(), 'close': CLOSE.replace(day=5).isoformat()}
     (tmp_path/'state.json').write_text(json.dumps(state))
     (tmp_path/'events.jsonl').write_text(json.dumps({'at': (opened+timedelta(minutes=1)).isoformat(), 'kind': 'flat'}))
-    coverage = audit(tmp_path, NOW)['sessions']['2026-11-05']['event_coverage']
+    coverage = audit(tmp_path, now)['sessions']['2026-11-05']['event_coverage']
     assert coverage['opening_gap_seconds'] == 60
     assert coverage['closing_gap_seconds'] is None
     assert coverage['long_gap_interval_seconds'] == 0  # exactly 120 seconds is not over threshold
 
 
 def test_unknown_intent_and_corrupt_tail_fail_closed_without_payloads(tmp_path):
-    s=fixture(tmp_path);s['orders']={'private-id':{'payload':{'account':'private-account'}}}
+    s = fixture(tmp_path)
+    s['orders'] = {'private-id':{'payload':{'account':'private-account'}}}
     (tmp_path/'state.json').write_text(json.dumps(s))
-    with (tmp_path/'events.jsonl').open('a') as f:f.write('{"private_secret":')
+    with (tmp_path/'events.jsonl').open('a') as f:
+        f.write('{"private_secret":')
     r=audit(tmp_path,NOW)
     assert r['nonterminal_order_intents']==1 and r['malformed_or_future_events']==1
     assert 'private' not in json.dumps(r)
@@ -101,7 +106,10 @@ def test_missing_state_is_review_required(tmp_path):
 
 def test_recovered_collector_does_not_erase_reported_coverage_gap(tmp_path):
     fixture(tmp_path)
-    p=tmp_path/'news/status.json';n=json.loads(p.read_text());n['coverage_gap']=True;p.write_text(json.dumps(n))
+    path = tmp_path/'news/status.json'
+    news = json.loads(path.read_text())
+    news['coverage_gap'] = True
+    path.write_text(json.dumps(news))
     r=audit(tmp_path,NOW)
     assert r['news_fresh'] and 'news_coverage_gap' in r['issues']
     assert r['status']=='review_required'
@@ -155,8 +163,51 @@ def test_string_boolean_cannot_establish_closed_session(tmp_path):
     assert 'invalid_session_interval:2026-11-04' in audit(tmp_path, NOW)['issues']
 
 
+@pytest.mark.parametrize('change', [
+    {'close': '2026-11-04T14:32:00Z'},
+    {'open': '2026-11-04T14:29:59.999999Z'},
+    {'close': '2026-11-04T21:00:00.0000001Z'},
+    {'open': '2026-11-05T14:30:00Z', 'close': '2026-11-05T21:00:00Z'},
+    {'blocked': []},
+    {'partial_attendance': 0},
+    {'closed': False, 'closed_recorded_at': CLOSE.isoformat()},
+])
+def test_invalid_session_cannot_establish_coverage_from_empty_journal(tmp_path, change):
+    state = fixture(tmp_path)
+    state['sessions']['2026-11-04'] = {
+        'open': OPEN.isoformat(), 'close': CLOSE.isoformat(), 'closed': True,
+        'blocked': None, 'partial_attendance': False, **change,
+    }
+    (tmp_path/'state.json').write_text(json.dumps(state))
+    (tmp_path/'events.jsonl').write_text('')
+    result = audit(tmp_path, NOW)
+    assert result['status'] == 'review_required'
+    assert result['issues'] == ['invalid_session_interval:2026-11-04']
+    assert not result['sessions']
+
+
+@pytest.mark.parametrize('target,original,corrupt,issue', [
+    ('news/status.json', '"coverage_gap":', '"coverage_gap":true,"coverage_gap":', 'unreadable:news/status.json'),
+    ('state.json', '"orders":', '"private-overflow":1e999,"orders":', 'unreadable:state.json'),
+    ('events.jsonl', '"kind":', '"kind":"private-event","kind":', 'malformed_or_future_events'),
+    ('news/status.json', '08:00:00+00:00', '09:00:00+00:60', 'news_unavailable'),
+    ('state.json', '08:00:00+00:00', '08:00:00.0000001Z', 'runner_heartbeat_missing_stale_or_future'),
+])
+def test_health_rejects_ambiguous_evidence_without_disclosure(tmp_path, target, original, corrupt, issue):
+    fixture(tmp_path)
+    path = tmp_path/target
+    raw = path.read_text()
+    assert original in raw
+    path.write_text(raw.replace(original, corrupt, 1))
+    result = audit(tmp_path, NOW)
+    assert result['status'] == 'review_required'
+    assert issue in result['issues']
+    assert 'private-' not in json.dumps(result)
+
+
 def test_session_timeline_separates_hold_polls_from_later_faults(tmp_path):
-    state=fixture(tmp_path);opened=NOW-timedelta(hours=18);closed=opened+timedelta(hours=6,minutes=30)
+    state = fixture(tmp_path)
+    opened, closed = OPEN, CLOSE
     state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':closed.isoformat(),'blocked':'monitoring_gap'}
     (tmp_path/'state.json').write_text(json.dumps(state))
     events=[{'at':(opened+timedelta(minutes=m)).isoformat(), 'kind':kind, **details}
@@ -170,7 +221,8 @@ def test_session_timeline_separates_hold_polls_from_later_faults(tmp_path):
                 (80,'flat',{})]]
     (tmp_path/'events.jsonl').write_text('\n'.join(json.dumps(e) for e in events))
     before=(tmp_path/'events.jsonl').read_bytes()
-    result=audit(tmp_path,NOW);timeline=result['sessions']['2026-11-04']['timeline']
+    result = audit(tmp_path, NOW)
+    timeline = result['sessions']['2026-11-04']['timeline']
     assert timeline['first_problem_category']=='transport_error'
     assert timeline['first_problem_event_at']==(opened+timedelta(minutes=66)).isoformat()
     assert timeline['proposal_poll_actions']=={'HOLD':2}
@@ -183,15 +235,19 @@ def test_session_timeline_separates_hold_polls_from_later_faults(tmp_path):
 
 @pytest.mark.parametrize('corruption', ['tail', 'action', 'order'])
 def test_untrustworthy_events_have_unknown_timeline(tmp_path, corruption):
-    state=fixture(tmp_path);opened=NOW-timedelta(hours=18)
-    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':(opened+timedelta(hours=6)).isoformat()}
+    state = fixture(tmp_path)
+    opened = OPEN
+    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':CLOSE.isoformat()}
     (tmp_path/'state.json').write_text(json.dumps(state))
     events=[{'at':(opened+timedelta(minutes=35)).isoformat(),'kind':'ai_proposal','action':'HOLD'},
             {'at':(opened+timedelta(minutes=36)).isoformat(),'kind':'flat'}]
-    if corruption=='action':events[0]['action']=['PRIVATE_ACTION']
-    if corruption=='order':events.reverse()
+    if corruption == 'action':
+        events[0]['action'] = ['PRIVATE_ACTION']
+    if corruption == 'order':
+        events.reverse()
     raw='\n'.join(json.dumps(e) for e in events)
-    if corruption=='tail':raw+='\nPRIVATE_CORRUPT'
+    if corruption == 'tail':
+        raw += '\nPRIVATE_CORRUPT'
     (tmp_path/'events.jsonl').write_text(raw)
     result=audit(tmp_path,NOW)
     assert result['sessions']['2026-11-04']['timeline'] is None
@@ -199,8 +255,9 @@ def test_untrustworthy_events_have_unknown_timeline(tmp_path, corruption):
 
 
 def test_unknown_problem_reason_never_leaks_and_no_problem_is_not_zero_time(tmp_path):
-    state=fixture(tmp_path);opened=NOW-timedelta(hours=18)
-    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':(opened+timedelta(hours=6)).isoformat()}
+    state = fixture(tmp_path)
+    opened = OPEN
+    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':CLOSE.isoformat()}
     (tmp_path/'state.json').write_text(json.dumps(state))
     (tmp_path/'events.jsonl').write_text(json.dumps({'at':(opened+timedelta(minutes=35)).isoformat(),'kind':'flat'}))
     timeline=audit(tmp_path,NOW)['sessions']['2026-11-04']['timeline']
@@ -214,8 +271,9 @@ def test_unknown_problem_reason_never_leaks_and_no_problem_is_not_zero_time(tmp_
 
 @pytest.mark.parametrize('kind', ['flat', 'waiting_for_cancel', 'order_submitted'])
 def test_monitoring_gap_actions_are_visible_without_claiming_detection_time(tmp_path, kind):
-    state=fixture(tmp_path);opened=NOW-timedelta(hours=18)
-    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':(opened+timedelta(hours=6)).isoformat(),'blocked':'monitoring_gap'}
+    state = fixture(tmp_path)
+    opened = OPEN
+    state['sessions']['2026-11-04']={'open':opened.isoformat(),'close':CLOSE.isoformat(),'blocked':'monitoring_gap'}
     (tmp_path/'state.json').write_text(json.dumps(state))
     at=(opened+timedelta(minutes=41)).isoformat()
     events=[{'at':at,'kind':kind,'reason':'monitoring_gap'},
