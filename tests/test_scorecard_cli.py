@@ -231,3 +231,56 @@ s.main()
     assert len(report['sessions']) == 20
     retained = json.loads((tmp_path/'data/research/new.json').read_bytes())
     assert retained['sessions'][0]['received_at'] == '2026-12-03T08:00:01+00:00'
+
+
+@pytest.mark.parametrize('defect', [
+    'duplicate', 'off_minute', 'bool_version', 'offset', 'private_date',
+    'request_fraction', 'receipt_fraction', 'bars_shape', 'sessions_shape',
+])
+def test_cli_rejects_ambiguous_reference_without_leaking_input(tmp_path, defect):
+    write_fixture(tmp_path)
+    path = tmp_path / 'reference.json'
+    data = json.loads(path.read_bytes())
+    session = data['sessions'][0]
+    bar = session['bars'][0]
+    if defect == 'off_minute':
+        bar['t'] = '2026-11-04T14:30:00.000000001Z'
+    elif defect == 'bool_version':
+        data['version'] = True
+    elif defect == 'offset':
+        bar['t'] = '2026-11-04T15:30:00+00:60'
+    elif defect == 'private_date':
+        session['received_at'] = 'private-marker'
+    elif defect == 'request_fraction':
+        data['requested_at'] = '2026-11-05T12:00:00.000000001Z'
+    elif defect == 'receipt_fraction':
+        session['received_at'] = '2026-12-03T08:00:00.000000001Z'
+    elif defect == 'bars_shape':
+        session['bars'] = {}
+    elif defect == 'sessions_shape':
+        data['sessions'] = {}
+    payload = json.dumps(data)
+    if defect == 'duplicate':
+        payload = payload.replace('"o":', '"o": "private-marker", "o":', 1)
+    path.write_text(payload)
+    result = run_cli(tmp_path, 'none')
+    assert result.returncode == 2
+    assert not result.stdout
+    assert 'Scorecard evidence changed or is unverifiable' in result.stderr
+    assert 'private-marker' not in result.stderr and 'Traceback' not in result.stderr
+
+
+@pytest.mark.parametrize(('quote_time', 'usable'), [
+    ('2026-11-04T15:10:07.000000000Z', 2),
+    ('2026-11-04T15:10:07.000000001Z', 1),
+    ('2026-11-04T15:09:02.000000001Z', 2),
+    ('2026-11-04T15:09:01.999999999Z', 1),
+])
+def test_quote_eligibility_keeps_provider_nanoseconds(quote_time, usable):
+    from cash_cow.paper.scorecard import execution_counts
+    from test_scorecard import execution_fixture
+    state = execution_fixture()
+    state['orders']['entry']['reference_quote']['t'] = quote_time
+    result = execution_counts(state)
+    assert result['orders_with_fills'] == 2
+    assert result['orders_with_usable_reference_quote'] == usable

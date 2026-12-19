@@ -11,7 +11,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from cash_cow.daily_report import load_performance
-from .client import PaperClient, iso, timestamp
+from cash_cow.evidence_json import decode_object
+from cash_cow.packet_research.clocks import provider_timestamp, timestamp
+from .client import PaperClient, iso
 from . import attendance, decision_audit, health
 from .broker_audit import finite
 from .ai import SCHEMA
@@ -72,7 +74,8 @@ def execution_counts(state, capital=2000, max_quote_age_seconds=60):
             try:
                 quote = order['reference_quote']
                 bid, ask = finite(quote['bp']), finite(quote['ap'])
-                age = (timestamp(order['created_at'])-timestamp(quote['t'])).total_seconds()
+                instant, tail_ns = provider_timestamp(quote['t'])
+                age = (timestamp(order['created_at']) - instant).total_seconds() - tail_ns / 1e9
                 if not 0 < bid <= ask or not -5 <= age <= max_quote_age_seconds:
                     raise ValueError('Invalid reference quote')
                 reference_price = ask if side == 'buy' else bid
@@ -132,6 +135,8 @@ def interval(row):
 def reference(row, bars):
     """Independent USD 2,000 day; missing boundaries never become zero return."""
     opening, closing = interval(row)
+    if not isinstance(bars, list):
+        raise ValueError('Invalid reference bars')
     indexed = {}
     for bar in bars:
         at = timestamp(bar['t'])
@@ -152,7 +157,10 @@ def reference(row, bars):
         return {'status': 'missing_boundary_minutes', 'return': None, 'modeled_cost_usd': None, **coverage}
     entry, exit_price = Decimal(str(indexed[opening]['o'])), Decimal(str(indexed[last]['c']))
     qty = int((Decimal('1899') / entry).to_integral_value(rounding=ROUND_FLOOR))
-    fee = lambda price: max(Decimal('.40'), Decimal('.0035') * qty) + Decimal('.0002') * qty * price
+
+    def fee(price):
+        return max(Decimal('.40'), Decimal('.0035') * qty) + Decimal('.0002') * qty * price
+
     cost = fee(entry) + fee(exit_price) if qty else Decimal(0)
     pnl = qty * (exit_price - entry) - cost
     return {'status': 'reference_available', 'return': float(pnl / 2000),
@@ -196,14 +204,16 @@ def evaluate(snapshot, session_rows, now, calendar):
     if scheduled[-1][0] != str(END):
         raise ValueError('Calendar changed the registered window; review before extending')
     expected = {day: (opened, closed) for day, opened, closed in scheduled if closed <= now}
-    if snapshot.get('version') != 1 or snapshot.get('source') != SOURCE:
+    if (type(snapshot.get('version')) is not int or snapshot['version'] != 1
+            or snapshot.get('source') != SOURCE or not isinstance(snapshot.get('sessions'), list)):
         raise ValueError('Unrecognized reference snapshot')
     requested = timestamp(snapshot['requested_at'])
     if requested > now:
         raise ValueError('Future snapshot')
     refs, last_day = {}, None
     for item in snapshot['sessions']:
-        row = item['calendar']; day = row['date']
+        row = item['calendar']
+        day = row['date']
         opened, closing = interval(row)
         if day not in expected or (opened, closing) != expected[day]:
             raise ValueError('Reference interval disagrees with independent calendar')
@@ -285,15 +295,15 @@ def build_report(path, calendar_path, root=ROOT, now=None):
     """Recompute the existing scorecard offline from saved source evidence."""
     now = now or datetime.now(timezone.utc)
     calendar_raw = Path(calendar_path).read_bytes()
-    calendar = json.loads(calendar_raw)
+    calendar = decode_object(calendar_raw)
     attendance.calendar_sessions(calendar, str(START), 20, now)
     path, root = Path(path), Path(root)
     raw = path.read_bytes()
-    snapshot = json.loads(raw)
+    snapshot = decode_object(raw)
     directory = root/'data/telemetry/paper_ai_v1'
     config_path = root/'configs/paper_ai_v1.json'
     config_raw = config_path.read_bytes()
-    cfg = json.loads(config_raw)
+    cfg = decode_object(config_raw)
     performance = load_performance(directory/'sessions.json', now.astimezone(NY).date(), directory/'state.json')
     exported = (directory/'sessions.json').read_bytes()
     if hashlib.sha256(exported).hexdigest() != performance['sha256']:
@@ -301,8 +311,8 @@ def build_report(path, calendar_path, root=ROOT, now=None):
     decisions = decision_audit.audit(directory, cfg, now=now)
     operating = health.audit(directory, now=now)
     state_raw = (directory/'state.json').read_bytes()
-    executions = execution_counts(json.loads(state_raw), cfg['capital'], cfg['max_quote_age_seconds'])
-    rows = evaluate(snapshot, json.loads(exported)['sessions'], now, calendar)
+    executions = execution_counts(decode_object(state_raw), cfg['capital'], cfg['max_quote_age_seconds'])
+    rows = evaluate(snapshot, decode_object(exported)['sessions'], now, calendar)
     coverage = attendance.audit(directory, calendar, str(START), now=now)
     coverage_by_day = {row['date']: row['status'] for row in coverage['sessions']}
     for row in rows:
@@ -336,11 +346,19 @@ def main():
     parser.add_argument('--calendar', required=True, type=Path,
                         help='Independent full twenty-session Alpaca calendar snapshot')
     args = parser.parse_args()
+    try:
+        _run(args, parser)
+    except (OSError, EOFError, ValueError, TypeError, LookupError, AttributeError,
+            ArithmeticError, RecursionError):
+        parser.error('Scorecard evidence changed or is unverifiable')
+
+
+def _run(args, parser):
     now = datetime.now(timezone.utc)
     path = args.fetch or args.snapshot
     if args.fetch:
         calendar_raw = args.calendar.read_bytes()
-        calendar = json.loads(calendar_raw)
+        calendar = decode_object(calendar_raw)
         attendance.calendar_sessions(calendar, str(START), 20, now)
         if not path.resolve().is_relative_to((ROOT/'data/research').resolve()):
             parser.error('Fetched raw data must remain inside ignored data/research/')
