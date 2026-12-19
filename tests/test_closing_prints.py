@@ -90,5 +90,32 @@ def test_offline_cli_preserves_early_close_and_refuses_incomplete_comparisons(
         assert report['groups']['controls']['p_neither'] == 1
         assert report['unchanged_input_issues'] == ['daily_close_difference_exceeds_10bps']
         assert report['probe_manifest_sha256'] == sha256(manifest)
+        assert report['sequences']['flagged']['first_reference_only_last_reference_only'] == 1
+        assert report['sequences']['controls']['first_neither_last_neither'] == 1
     else:
         assert report == {'status': 'review_required', 'issues': ['invalid_closing_evidence']}
+
+
+def test_nanosecond_groups_do_not_use_file_order_to_break_ties():
+    one = {'t': '2022-11-23T21:00:00.000000001Z', 'c': ['6'], 'p': '100'}
+    two = dict(one, t='2022-11-23T21:00:00.000000002Z', p='101')
+    tied = dict(two, t='2022-11-23T16:00:00.000000002-05:00', p='100')
+    rows = [one, dict(one), two, tied]
+    result = module.sequence_counts(rows, 101, 100)
+    assert result == module.sequence_counts(reversed(rows), 101, 100)
+    assert result['first_reference_only_last_both'] == 1
+    assert result['timestamps'] == result['tied_timestamps'] == 2
+    assert result['first_tie'] == result['last_tie'] == result['recurrent_price'] == 1
+    assert result['first_conflict'] == result['same_endpoint_price'] == 0
+    assert result['conflicting_timestamps'] == result['last_conflict'] == 1
+    assert module.sequence_counts([one, two], 100, 101)['first_daily_only_last_reference_only'] == 1
+
+
+def test_no_eligible_record_is_distinct_from_a_price_that_matches_neither_close():
+    rows = [{'c': ['M']}, {'c': ['9']}, {}]
+    assert module.sequence_counts(rows, 101, 100) == {'sessions': 1, 'no_6': 1}
+    rows += [{'t': '2022-11-23T21:00:00Z', 'c': ['6', 'X'], 'p': '105'}]
+    result = module.sequence_counts(rows, 101, 100)
+    assert result['first_neither_last_neither'] == result['same_endpoint_price'] == 1
+    assert result['recurrent_price'] == result['multiple_timestamps'] == 0
+    assert module.sequence_counts(rows, 105, 105)['first_both_last_both'] == 1

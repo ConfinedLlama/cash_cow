@@ -78,6 +78,36 @@ def classify(rows, daily, reference):
     return counts
 
 
+def sequence_counts(rows, daily, reference):
+    """Compare timestamp groups across venues, without ordering tied records."""
+    groups = {}
+    counts = Counter(sessions=1)
+    for row in rows:
+        if '6' in (row.get('c') or []):
+            # audit_snapshot has checked the timezone and nanosecond precision.
+            groups.setdefault(pd.Timestamp(row['t']), []).append(cents(row['p']))
+    if not groups:
+        counts['no_6'] = 1
+        return counts
+
+    counts['timestamps'] = len(groups)
+    counts['multiple_timestamps'] = int(len(groups) > 1)
+    counts['tied_timestamps'] = sum(len(prices) > 1 for prices in groups.values())
+    counts['conflicting_timestamps'] = sum(len(set(prices)) > 1 for prices in groups.values())
+    counts['recurrent_price'] = int(
+        sum(len(set(prices)) for prices in groups.values()) > len(set().union(*groups.values()))
+    )
+    first, last = groups[min(groups)], groups[max(groups)]
+    for label, prices in [('first', first), ('last', last)]:
+        counts[label + '_tie'] = int(len(prices) > 1)
+        counts[label + '_conflict'] = int(len(set(prices)) > 1)
+    counts['same_endpoint_price'] = int(len(set(first + last)) == 1)
+    start = membership(set(first), daily, reference)
+    finish = membership(set(last), daily, reference)
+    counts[f'first_{start}_last_{finish}'] = 1
+    return counts
+
+
 def bound_json(path, expected):
     raw = read_evidence(path)
     if hashlib.sha256(raw).hexdigest() != expected:
@@ -102,6 +132,7 @@ def audit(path, root=ROOT):
     daily.index = pd.to_datetime(daily.timestamp, utc=True).dt.tz_convert(NY).dt.strftime('%Y-%m-%d')
     reference = read_bound_csv(root, baseline, data/'SPY.csv', index_col=0, dtype=str)
     totals = {'flagged': Counter(), 'controls': Counter()}
+    sequences = {key: Counter() for key in totals}
     for probe, verified in zip(manifest['probes'], snapshot['probes'], strict=True):
         start, end = pd.Timestamp(probe['start']), pd.Timestamp(probe['end_exclusive'])
         if start not in expected or end - start != pd.Timedelta(seconds=1) or not verified['pagination_complete']:
@@ -109,16 +140,20 @@ def audit(path, root=ROOT):
         day = expected.pop(start)
         response = bound_json(path.parent/probe['response_file'], verified['response_sha256'])
         rows = (response['trades'] or {}).get('SPY', [])
-        totals[groups[day]].update(classify(rows, cents(daily.at[day, 'close']), cents(reference.at[day, 'Close'])))
+        closes = cents(daily.at[day, 'close']), cents(reference.at[day, 'Close'])
+        totals[groups[day]].update(classify(rows, *closes))
+        sequences[groups[day]].update(sequence_counts(rows, *closes))
     if expected or audit_snapshot(path) != snapshot:
         raise ValueError('Missing or changed probe evidence')
     verify_bindings(root, baseline)
     return {
-        'audit_version': 'closing_prints_v1', 'status': baseline['status'],
+        'audit_version': 'closing_prints_v2', 'status': baseline['status'],
+        'sequences': sequences,
         'unchanged_input_issues': baseline['issues'], 'groups': totals,
         'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256'],
         'probe_manifest_sha256': snapshot['manifest_sha256'],
         'limits': 'Cent agreement in one second only. Absent counter keys mean zero. '
+                  'Sequences use sets of all condition 6 prices at each endpoint timestamp. '
                   'The code-P subset is exploratory. No official price determination or data repair.',
     }
 
