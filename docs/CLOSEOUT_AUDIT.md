@@ -35,3 +35,16 @@ Source failures and unsupported claims remain failures rather than being repaire
 The synthetic CLI tests retain a losing session and missing sessions, forbid network access, verify no source writes and exercise changed provenance, incomplete rows, false monthly claims, decision inconsistencies and competing writes.
 The shared scorecard fetch-path regression separately verifies that response receipts are evaluated after request time.
 These tests are software validation, not new trial or trading results.
+
+## Stop events after the trial
+
+A login after the trial can leave an additional stopped event and change the state file.
+The decision manifest includes the entire event journal.
+When only the state and decision hashes differ, the command tests whether the journal bytes through the original closeout timestamp, together with today's decision files and subscription ledger, reproduce the pinned decision manifest.
+It checks that every later event is a strictly ordered, completed stop record and that the final record matches the current state.
+The optional `journal_diagnostic` reports the count only when the observations agree and the sources remain stable.
+It cannot verify the original state bytes, the cause of a launch or historical account ownership.
+
+Both original issues, exit 2 and the strict daily report refusal stay in force.
+Keep the original pin and all journal records.
+Use a dated comparison for investigation and report every unverifiable binding explicitly.

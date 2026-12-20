@@ -11,7 +11,8 @@ import json
 from pathlib import Path
 
 from . import scorecard
-from .client import timestamp
+from cash_cow.evidence_json import decode_object
+from cash_cow.packet_research.clocks import timestamp
 
 ROOT = Path(__file__).resolve().parents[2]
 CLOSEOUT = 'reports/research/paper_ai_v1_closeout_2026-12-03.json'
@@ -98,6 +99,49 @@ def compare(current, retained, configuration_hash):
     return issues
 
 
+def _stop_suffix(root, before, retained, now):
+    """Test a single cutoff against the pinned manifest without altering the journal."""
+    directory = root / 'data/telemetry/paper_ai_v1'
+    path = directory / 'events.jsonl'
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != before[path]:
+        return None
+    cutoff = timestamp(retained['recorded_at'])
+    prefix = hashlib.sha256()
+    last, count = None, 0
+    for line in raw.splitlines(keepends=True):
+        event = decode_object(line)
+        at = timestamp(event['at'])
+        if at <= cutoff:
+            if last is not None:
+                return None
+            prefix.update(line)
+            continue
+        if (not line.endswith(b'\n') or event.get('kind') != 'stopped'
+                or set(event) - {'kind', 'at', 'next_open'}
+                or at > now or (last is not None and at <= timestamp(last['at']))
+                or ('next_open' in event and timestamp(event['next_open']) <= at)):
+            return None
+        last = event
+        count += 1
+    if last is None:
+        return None
+    state_path = directory / 'state.json'
+    state = state_path.read_bytes()
+    if (hashlib.sha256(state).hexdigest() != before[state_path]
+            or decode_object(state).get('last_event') != last):
+        return None
+    ledger = 'ai_subscription_usage.json'
+    manifest = {'events.jsonl': prefix.hexdigest(), ledger: before[directory / ledger]}
+    manifest.update({str(p.relative_to(directory)): digest for p, digest in before.items()
+                     if p.parent == directory / 'ai_decisions'})
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    if digest != retained['provenance']['decision_manifest_sha256']:
+        return None
+    return {'decision_manifest_matches_through_closeout': True,
+            'later_stop_events': count, 'original_state_verified': False}
+
+
 def audit(root, calendar, snapshot=None, closeout=None, now=None):
     root, calendar = Path(root), Path(calendar)
     snapshot, closeout = Path(snapshot or root/REFERENCE), Path(closeout or root/CLOSEOUT)
@@ -114,10 +158,17 @@ def audit(root, calendar, snapshot=None, closeout=None, now=None):
     configuration = json.loads((root/'configs/paper_ai_v1.json').read_bytes())
     configuration_hash = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
     issues = compare(current, retained, configuration_hash)
+    diagnostic = None
+    if set(issues) == {'decision_manifest_provenance_changed', 'state_provenance_changed'}:
+        diagnostic = _stop_suffix(root, before, retained, now)
     if source_hashes(root, calendar, snapshot, closeout) != before:
         issues.append('evidence_changed_during_audit')
+        diagnostic = None
     if issues:
-        return {'status': 'review_required', 'issues': sorted(set(issues))}
+        result = {'status': 'review_required', 'issues': sorted(set(issues))}
+        if diagnostic:
+            result['journal_diagnostic'] = diagnostic
+        return result
     return {'status': 'closed_trial_unchanged', 'issues': [], 'trial': 'paper_ai_v1',
             'as_of': now.isoformat(), 'retained_closeout_sha256': before[closeout],
             'elapsed_sessions': 20, 'coverage': retained['coverage'],
