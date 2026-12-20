@@ -107,7 +107,41 @@ def test_cli_uses_bound_files_and_preserves_failures(tmp_path, monkeypatch, caps
         assert result['unchanged_input_issues'] == ['missing_regular_minutes', 'daily_close_difference_exceeds_10bps']
         assert result['flagged_dates'] == ['2022-11-25']
         assert result['groups']['controls']['sessions'] == 1
+        overnight = result['overnight_by_prior_close']
+        assert overnight['controls']['both_fields']['pairs'] == 1
+        assert overnight['flagged']['prior_close_only']['max_absolute_change_bps'] is None
         assert result['manifest_sha256'] == baseline['manifest_sha256']
     else:
         assert result == {'status': 'review_required', 'issues': ['invalid_daily_field_evidence']}
     assert before == {p: sha256(p) for p in before}
+
+
+def test_overnight_uses_prior_flag_across_holiday_and_keeps_zero_separate():
+    daily, reference = frames()
+    reference[:] = daily
+    # Wednesday leads to Friday across Thanksgiving. Yahoo has the higher prior close.
+    reference.iloc[1, 3] = 102.
+    daily.iloc[2, 0] = 101.
+    reference.iloc[2, 0] = 102.
+    reference.iloc[-1, 3] = 103.  # Cannot start a pair.
+    result = fields.compare_fields(daily, reference)['overnight_by_prior_close']
+    assert result['controls']['both_fields']['pairs'] == 2
+    assert result['controls']['both_fields']['max_absolute_change_bps'] == 0
+    both, prior = (result['flagged'][name] for name in ('both_fields', 'prior_close_only'))
+    assert both['pairs'] == prior['pairs'] == 1
+    assert both['one_zero'] == prior['strict_reversals'] == 1
+    assert prior['one_zero'] == both['strict_reversals'] == 0
+    assert both['max_absolute_change_bps'] == 100
+    assert prior['max_absolute_change_bps'] == pytest.approx((1.01 - 101/102) * 10000)
+
+
+def test_ordinary_open_disagreement_and_strict_ten_basis_point_boundary():
+    daily, reference = frames()
+    reference[:] = daily
+    reference.iloc[1, 0] = 100.1
+    reference.iloc[2, 0] = 100.100001
+    result = fields.compare_fields(daily, reference)['overnight_by_prior_close']['controls']
+    assert result['both_fields']['change_over_10bps'] == 1
+    assert result['both_fields']['one_zero'] == 2
+    assert result['prior_close_only']['change_over_10bps'] == 0
+    assert result['prior_close_only']['one_zero'] == 0

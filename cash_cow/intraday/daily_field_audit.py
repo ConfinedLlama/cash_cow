@@ -1,4 +1,5 @@
 """Offline comparison of daily SPY price fields on the retained v4 calendar."""
+from fractions import Fraction
 import json
 
 import pandas as pd
@@ -12,6 +13,33 @@ from .input_audit import (
 
 FIELDS = ['open', 'high', 'low', 'close']
 THRESHOLD_BPS = 10
+
+
+def overnight_differences(daily, reference, flagged):
+    """Pair each validated prior close with the next scheduled open, including holiday gaps."""
+    groups = {name: {variant: dict(pairs=0, strict_reversals=0, one_zero=0,
+                                      change_over_10bps=0, max_absolute_change_bps=None)
+                     for variant in ('both_fields', 'prior_close_only')}
+              for name in ('flagged', 'controls')}
+    # Exact ratios of decimal representations avoid rounding a flat gap into
+    # a directional reversal or counting exactly ten basis points as over ten.
+    for i in range(1, len(daily)):
+        group = groups['flagged' if flagged.iloc[i - 1] else 'controls']
+        prices = [Fraction(str(value)) for value in (
+            daily.close.iloc[i - 1], reference.close.iloc[i - 1],
+            daily.open.iloc[i], reference.open.iloc[i])]
+        a_close, y_close, a_open, y_open = prices
+        baseline = a_open / a_close - 1
+        for name, opening in [('both_fields', y_open), ('prior_close_only', a_open)]:
+            other = opening / y_close - 1
+            delta = abs(baseline - other) * 10000
+            counts = group[name]
+            counts['pairs'] += 1
+            counts['strict_reversals'] += baseline * other < 0
+            counts['one_zero'] += (baseline == 0) != (other == 0)
+            counts['change_over_10bps'] += delta > THRESHOLD_BPS
+            counts['max_absolute_change_bps'] = max(counts['max_absolute_change_bps'] or 0, float(delta))
+    return groups
 
 
 def compare_fields(daily, reference):
@@ -51,9 +79,11 @@ def compare_fields(daily, reference):
         }
     return {
         'groups': groups,
+        'overnight_by_prior_close': overnight_differences(daily, reference, flags.close),
         'flagged_dates': [str(day.date()) for day in flags.index[flags.close]],
         'threshold_bps': THRESHOLD_BPS,
-        'limits': 'Retrospective paired comparisons only. No price repair, trade inference, '
+        'limits': 'Raw next-open gaps are price comparisons before costs. The final date has no successor. '
+                  'No price repair, trade inference, '
                   'strategy selection or authorization to run the historical trial.',
     }
 
@@ -76,7 +106,7 @@ def audit(root=ROOT):
         raise ValueError('Close denominator changed')
     verify_bindings(root, baseline)
     return {
-        'audit_version': 'daily_field_audit_v1',
+        'audit_version': 'daily_field_audit_v2',
         'status': baseline['status'],
         'unchanged_input_issues': baseline['issues'],
         'source_sha256': baseline['source_sha256'],
