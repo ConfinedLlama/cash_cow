@@ -281,3 +281,108 @@ def test_cli_audit_cannot_change_configuration_after_fingerprint_check(cli, caps
 
     preflight.decision_audit.audit.side_effect = audit
     assert run_cli(capsys)['issues'] == ['frozen_model_preflight_not_verified']
+
+
+@pytest.mark.parametrize('child,issue', [
+    ('local', 'service_or_power_requires_review'),
+    ('broker', 'broker_reconciliation_requires_review'),
+    ('telemetry', 'heartbeat_not_fresh'),
+    ('decisions', 'local_model_allowance_not_available'),
+])
+@pytest.mark.parametrize('reported', [
+    '2026-11-15T08:00:00.000000001Z',  # future, despite matching the local microsecond
+    '2026-11-15T07:58:30Z',            # younger than 120 seconds but predates this invocation
+    '2026-11-15T09:00:00+00:60',       # fromisoformat normalizes the invalid offset
+    '2026-11-15T08:00:00',
+])
+def test_cli_child_clock_must_belong_to_this_check(cli, capsys, child, issue, reported):
+    children = {'local': preflight.readiness.inspect, 'broker': preflight.broker_audit.audit,
+                'telemetry': preflight.health.audit, 'decisions': preflight.decision_audit.audit}
+    children[child].return_value['as_of'] = reported
+    result = run_cli(capsys)
+    assert issue in result['issues']
+    if child == 'telemetry':
+        assert 'news_not_fresh_or_coverage_gap' in result['issues']
+        assert result['heartbeat_age_at_completion_seconds'] is None
+        assert result['news_age_at_completion_seconds'] is None
+    if child == 'decisions':
+        assert result['local_model_allowance']['remaining'] is None
+
+
+@pytest.mark.parametrize('changes', [
+    {'timestamp': '2026-11-15T08:00:30.000000001Z'},
+    {'timestamp': '2026-11-15T07:59:29.999999999Z'},
+    {'timestamp': '2026-11-15T09:00:00+00:60'},
+    {'timestamp': '2026-11-15T08:00:00.0000000001Z'},
+    {'timestamp': '2026-11-15T08:00:20Z', 'next_open': '2026-11-15T08:00:05Z'},
+    {'timestamp': '2026-11-15T08:00:20Z', 'next_open': '2026-11-15T08:00:20Z'},
+    {'next_open': '2026-11-16T15:30:00+00:60'},
+    {'next_close': '2026-11-16T21:00:00.000000001Z'},
+    {'is_open': True, 'timestamp': '2026-11-15T08:00:30.000000001Z'},
+])
+def test_cli_rejects_inconsistent_market_clock(cli, capsys, changes):
+    preflight.PaperClient.return_value.clock.return_value.update(changes)
+    result = run_cli(capsys)
+    assert result['issues'] == ['broker_clock_not_verified']
+    assert result['market_open'] is result['next_regular_open'] is None
+
+
+@pytest.mark.parametrize('reported', [
+    '2026-11-15T07:59:30Z', '2026-11-15T03:00:30.000000000-05:00',
+    '2026-11-15T08:00:29.999999999Z', '2026-11-15T07:59:30.000000001Z',
+])
+def test_cli_broker_skew_is_inclusive_and_preserves_nanoseconds(cli, capsys, reported):
+    preflight.PaperClient.return_value.clock.return_value['timestamp'] = reported
+    result = run_cli(capsys, expected_code=0)
+    assert result['next_regular_open'] == '2026-11-16T14:30:00+00:00'
+
+
+@pytest.mark.parametrize('change', [
+    {'status': 'review_required'},
+    {'issues': ['session_requires_coverage_review:2026-11-13'],
+     'sessions': {'2026-11-13': {'closed': True, 'unresolved_at_close': False}}},
+])
+def test_cli_health_status_must_agree_with_issues(cli, capsys, change):
+    preflight.health.audit.return_value.update(change)
+    assert run_cli(capsys)['issues'] == ['telemetry_requires_review']
+
+
+def test_cli_new_york_midnight_requires_current_day_allowance_evidence(cli, capsys):
+    finish = NOW.replace(hour=5)
+    start = finish - timedelta(seconds=1)
+    preflight.datetime.now.side_effect = [start, finish]
+    for child in (preflight.readiness.inspect, preflight.broker_audit.audit, preflight.health.audit,
+                  preflight.decision_audit.audit):
+        child.return_value['as_of'] = start.isoformat()
+    preflight.PaperClient.return_value.clock.return_value['timestamp'] = finish.isoformat()
+    result = run_cli(capsys)
+    assert result['issues'] == ['local_model_allowance_not_available']
+    assert result['local_model_allowance']['remaining'] is None
+
+
+def test_cli_inclusive_check_window_and_aged_evidence_limits(cli, capsys):
+    finish = NOW + timedelta(seconds=30)
+    preflight.datetime.now.side_effect = [NOW, finish]
+    preflight.health.audit.return_value.update(
+        as_of='2026-11-15T03:00:00.000000000-05:00', heartbeat_age_seconds=90, news_age_seconds=570)
+    result = run_cli(capsys, expected_code=0)
+    assert result['heartbeat_age_at_completion_seconds'] == 120
+    assert result['news_age_at_completion_seconds'] == 600
+
+
+@pytest.mark.parametrize('started', [
+    '2026-11-15T07:59:59Z', '2026-11-15T08:00:00.000001Z',
+    '2026-11-15T09:00:00+00:60', 'PRIVATE',
+])
+def test_cli_broker_audit_interval_is_inside_preflight(cli, capsys, started):
+    preflight.broker_audit.audit.return_value['started_at'] = started
+    assert run_cli(capsys)['issues'] == ['broker_reconciliation_requires_review']
+
+
+@pytest.mark.parametrize('age', [False, float('inf'), float('nan'), -0.000001, 10**400])
+def test_cli_invalid_age_keeps_independent_diagnostics(cli, capsys, age):
+    preflight.health.audit.return_value['heartbeat_age_seconds'] = age
+    result = run_cli(capsys)
+    assert result['issues'] == ['heartbeat_not_fresh']
+    assert result['heartbeat_age_at_completion_seconds'] is None
+    assert result['news_age_at_completion_seconds'] == 90

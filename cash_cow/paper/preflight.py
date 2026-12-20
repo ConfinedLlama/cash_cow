@@ -1,6 +1,6 @@
 """Combined read-only operational checks. Does not submit, restart or clear state."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -9,9 +9,10 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from ..evidence_json import decode_object
+from ..packet_research.clocks import provider_timestamp, timestamp
 from . import broker_audit, decision_audit, health, readiness
 from .ai import require_model_preflight
-from .client import PaperClient, timestamp
+from .client import PaperClient
 from .runner import validate_config
 
 NY = ZoneInfo('America/New_York')
@@ -25,7 +26,22 @@ def _subscription_limit(config):
     return limit
 
 
-def local_allowance(decisions, config, now):
+def _observed_at(item, now, started_at):
+    """Require fresh evidence from this invocation, including both ends of a broker audit."""
+    try:
+        observed = timestamp(item['as_of'])
+        earliest = now - timedelta(seconds=120)
+        if started_at is not None:
+            earliest = max(earliest, started_at)
+        first = timestamp(item['started_at']) if 'started_at' in item else observed
+        if earliest <= first <= observed <= now:
+            return observed
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def local_allowance(decisions, config, now, *, started_at=None):
     """Local persisted request cap only; never claim provider subscription quota."""
     day = str(now.astimezone(NY).date())
     result = {'status': 'unverified', 'session_date': day, 'used': None,
@@ -34,7 +50,9 @@ def local_allowance(decisions, config, now):
         limit = _subscription_limit(config)
         if decisions['status'] != 'integrity_checks_passed' or decisions['errors'] != {}:
             return result
-        if not 0 <= (now-timestamp(decisions['as_of'])).total_seconds() <= 120:
+        observed = _observed_at(decisions, now, started_at)
+        # A snapshot just before midnight cannot prove an empty next-day ledger.
+        if observed is None or str(observed.astimezone(NY).date()) != day:
             return result
         counts = decisions['subscription_attempts'].get(day, {})
         if not isinstance(counts, dict) or not counts.keys() <= {'pending', 'failed', 'completed'}:
@@ -52,29 +70,31 @@ def local_allowance(decisions, config, now):
 def summarize(local, broker, telemetry, clock, model_matches, started_at, now, allowance):
     """Fail closed on incomplete checks; retain prior session incidents separately."""
     issues, past = [], []
-    def fresh(item, seconds=120):
-        try:
-            age = (now-timestamp(item['as_of'])).total_seconds()
-            return 0 <= age <= seconds
-        except (KeyError, ValueError, TypeError, AttributeError):
-            return False
 
     if not 0 <= (now-started_at).total_seconds() <= 30:
         issues.append('check_window_exceeded_30_seconds')
-    if local.get('status') != 'local_checks_passed' or local.get('issues') != [] or not fresh(local):
+    if (local.get('status') != 'local_checks_passed' or local.get('issues') != []
+            or _observed_at(local, now, started_at) is None):
         issues.append('service_or_power_requires_review')
-    if broker.get('status') != 'reconciliation_checks_passed' or broker.get('issues') != [] or not fresh(broker):
+    if (broker.get('status') != 'reconciliation_checks_passed' or broker.get('issues') != []
+            or _observed_at(broker, now, started_at) is None):
         issues.append('broker_reconciliation_requires_review')
     if model_matches is not True:
         issues.append('frozen_model_preflight_not_verified')
     if allowance.get('status') != 'available' or allowance.get('session_date') != str(now.astimezone(NY).date()):
         issues.append('local_model_allowance_not_available')
+
+    observed = _observed_at(telemetry, now, started_at)
+
     def current_age(field):
         age = telemetry.get(field)
-        if (isinstance(age, bool) or not isinstance(age, (int, float))
-                or not math.isfinite(age) or age < 0 or not fresh(telemetry)):
+        if observed is None or type(age) not in (int, float) or age < 0:
             return None
-        return age + (now-timestamp(telemetry['as_of'])).total_seconds()
+        try:
+            adjusted = age + (now - observed).total_seconds()
+        except OverflowError:
+            return None
+        return adjusted if math.isfinite(adjusted) else None
 
     heartbeat, news_age = current_age('heartbeat_age_seconds'), current_age('news_age_seconds')
     if heartbeat is None or heartbeat > 120:
@@ -85,7 +105,8 @@ def summarize(local, broker, telemetry, clock, model_matches, started_at, now, a
     remaining = []
     today = str(now.astimezone(NY).date())
     raw_issues = telemetry.get('issues')
-    if not isinstance(raw_issues, list) or telemetry.get('status') not in ('no_local_issue_detected', 'review_required'):
+    expected_status = 'review_required' if raw_issues else 'no_local_issue_detected'
+    if not isinstance(raw_issues, list) or telemetry.get('status') != expected_status:
         remaining.append('invalid_telemetry')
     else:
         for label in raw_issues:
@@ -105,11 +126,15 @@ def summarize(local, broker, telemetry, clock, model_matches, started_at, now, a
     market_open, next_open = None, None
     try:
         market_open = clock['is_open']
-        if not isinstance(market_open, bool) or abs((now-timestamp(clock['timestamp'])).total_seconds()) > 30:
+        broker_time, tail_ns = provider_timestamp(clock['timestamp'])
+        limit = timedelta(seconds=30)
+        # The broker can supply nanoseconds while the local clock is on a microsecond grid.
+        if (not isinstance(market_open, bool)
+                or not (now - limit, 0) <= (broker_time, tail_ns) <= (now + limit, 0)):
             raise ValueError()
         if not market_open:
             opened, closed = timestamp(clock['next_open']), timestamp(clock['next_close'])
-            if not now < opened < closed:
+            if not max(now, broker_time) < opened < closed:
                 raise ValueError()
             next_open = opened.isoformat()
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -204,7 +229,7 @@ def inspect(root, *, client=None):
     if not _unchanged(config_path, config_snapshot):
         return {'status': 'attention_required', 'issues': ['configuration_changed_during_preflight']}
     finished = datetime.now(timezone.utc)
-    allowance = local_allowance(decisions, cfg, finished)
+    allowance = local_allowance(decisions, cfg, finished, started_at=started)
     return summarize(local, broker, telemetry, clock, model_matches, started, finished, allowance)
 
 
