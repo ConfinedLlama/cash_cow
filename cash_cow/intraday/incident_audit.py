@@ -9,7 +9,9 @@ from urllib.parse import urlsplit
 import pandas as pd
 
 from cash_cow.data import ROOT, sha256
+from cash_cow.evidence_json import decode_object
 from .data import NY
+from .evidence_clock import instant
 from .halt_audit import _intervals
 from .input_audit import audit_cache
 
@@ -22,10 +24,7 @@ CATEGORIES = ('reported_unavailability_full_minute', 'reported_unavailability_pa
 
 
 def _timestamp(value):
-    at = pd.Timestamp(value)
-    if pd.isna(at) or at.tz is None:
-        raise ValueError('Incident times require explicit timezones')
-    return at.tz_convert('UTC')
+    return instant(value).tz_convert('UTC')
 
 
 def compare_incidents(gaps, reference, now=None):
@@ -113,7 +112,7 @@ def audit(reference_path, root=ROOT, now=None):
     raw = reference_path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     baseline = audit_cache(root)
-    result = compare_incidents(baseline['missing_intervals'], json.loads(raw), now)
+    result = compare_incidents(baseline['missing_intervals'], decode_object(raw), now)
     bindings = {**baseline['source_sha256'], **baseline['manifest_sha256']}
     if (sha256(reference_path) != digest or
             any(sha256(root/path) != expected for path, expected in bindings.items())):
@@ -131,7 +130,7 @@ def main():
     try:
         result = audit(args.reference)
         rendered = json.dumps(result, indent=2, allow_nan=False)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError, RecursionError):
         print(json.dumps({'status': 'review_required', 'issues': ['invalid_or_unreadable_incident_evidence']}))
         return 2
     print(rendered)

@@ -87,15 +87,24 @@ def test_overlapping_references_do_not_double_count_and_specific_bounds_win():
                                    'quote_only', 'unknown_symbol_scope'])
 def test_invalid_or_out_of_protocol_reference_is_rejected(change):
     record = incident()
-    if change == 'future_observed': record['source']['first_observed_at'] = '2026-12-14T00:00:00Z'
-    elif change == 'before_publication': record['source']['first_observed_at'] = '2021-05-05T00:00:00Z'
-    elif change == 'naive': record['start'] = '2021-05-05T15:26:56'
-    elif change == 'reserved': record['end_exclusive'] = '2025-01-01T00:01:00Z'
-    elif change == 'bad_hash': record['source']['response_sha256'] = 'bad'
-    elif change == 'bad_kind': record['kind'] = 'trading_halt'
-    elif change == 'bad_precision': record['bounds_precision'] = 'exact_enough'
-    elif change == 'quote_only': record['affected_data'] = ['quotes']
-    elif change == 'unknown_symbol_scope': record['symbol_scope'] = 'network_context_only'
+    if change == 'future_observed':
+        record['source']['first_observed_at'] = '2026-12-14T00:00:00Z'
+    elif change == 'before_publication':
+        record['source']['first_observed_at'] = '2021-05-05T00:00:00Z'
+    elif change == 'naive':
+        record['start'] = '2021-05-05T15:26:56'
+    elif change == 'reserved':
+        record['end_exclusive'] = '2025-01-01T00:01:00Z'
+    elif change == 'bad_hash':
+        record['source']['response_sha256'] = 'bad'
+    elif change == 'bad_kind':
+        record['kind'] = 'trading_halt'
+    elif change == 'bad_precision':
+        record['bounds_precision'] = 'exact_enough'
+    elif change == 'quote_only':
+        record['affected_data'] = ['quotes']
+    elif change == 'unknown_symbol_scope':
+        record['symbol_scope'] = 'network_context_only'
     records = reference(record, copy.deepcopy(record)) if change == 'duplicate' else reference(record)
     with pytest.raises(ValueError):
         compare_incidents([gap()], records, NOW)
@@ -130,7 +139,8 @@ raise SystemExit(module.main())
 @pytest.mark.parametrize('malformed', [False, True])
 def test_cli_keeps_input_failure_and_sanitizes_invalid_reference(tmp_path, malformed):
     records = reference()
-    if malformed: records['incidents'][0]['start'] = 'PRIVATE_NOT_A_TIMESTAMP'
+    if malformed:
+        records['incidents'][0]['start'] = 'PRIVATE_NOT_A_TIMESTAMP'
     path = tmp_path/'reference.json'
     path.write_text(json.dumps(records))
     before = path.read_bytes()
@@ -147,3 +157,35 @@ def test_cli_keeps_input_failure_and_sanitizes_invalid_reference(tmp_path, malfo
         assert parsed['unchanged_input_issues'] == ['missing_regular_minutes']
         assert parsed['missing_minutes'] == 5
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('defect', ['duplicate', 'offset', 'precision', 'future', 'deep', 'overflow'])
+def test_cli_rejects_ambiguous_or_inexact_dissemination_evidence(tmp_path, defect):
+    raw = json.dumps(reference())
+    if defect == 'duplicate':
+        raw = raw.replace('"start":', '"start": "PRIVATE", "start":')
+    elif defect == 'offset':
+        raw = raw.replace('15:26:56Z', '16:26:56+00:60')
+    elif defect == 'precision':
+        raw = raw.replace('15:26:56Z', '15:27:00.0000000001Z')
+    elif defect == 'future':
+        raw = raw.replace('08:00:00Z', '09:00:00.0000000001Z')
+    elif defect == 'deep':
+        raw = '[' * 2000 + ']' * 2000
+    else:
+        raw = raw.replace('{', '{"extra": 1e500,', 1)
+    path = tmp_path / 'reference.json'
+    path.write_text(raw)
+    result = subprocess.run([sys.executable, '-c', CLI, str(path)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout) == {
+        'status': 'review_required', 'issues': ['invalid_or_unreadable_incident_evidence']}
+    assert path.read_text() == raw
+
+
+def test_one_nanosecond_inside_first_minute_remains_partial():
+    rows = reference(incident(start='2021-05-05T15:27:00.000000001Z'))
+    result = compare_incidents([gap()], rows, NOW)['unique_minute_categories']
+    assert result['reported_unavailability_full_minute'] == 4
+    assert result['reported_unavailability_partial_minute'] == 1

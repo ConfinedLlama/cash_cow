@@ -1,18 +1,20 @@
 """Describe historical gap overlap with sourced halts; never exempt gaps."""
+import hashlib
 import json
 
 import pandas as pd
 
 from cash_cow.data import ROOT, sha256
+from cash_cow.evidence_json import decode_object
+from .evidence_clock import instant
 from .input_audit import audit_cache
 
 
 def _intervals(rows, minute_grid=False):
     intervals = []
     for row in rows:
-        start, end = pd.Timestamp(row['start']), pd.Timestamp(row['end_exclusive'])
-        if (pd.isna(start) or pd.isna(end) or start.tz is None or end.tz is None
-                or start >= end):
+        start, end = instant(row['start']), instant(row['end_exclusive'])
+        if start >= end:
             raise ValueError('Invalid interval')
         start, end = start.tz_convert('UTC'), end.tz_convert('UTC')
         if intervals and start < intervals[-1][1]:
@@ -54,13 +56,17 @@ def classify_gaps(gaps, halts):
 def audit_halts(root=ROOT):
     diagnostic = audit_cache(root)
     reference_path = root/'configs/historical_mwcb_2020.json'
-    reference = json.loads(reference_path.read_text())
+    raw = reference_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    reference = decode_object(raw)
     result = classify_gaps(diagnostic['missing_intervals'], reference['halts'])
+    if sha256(reference_path) != digest:
+        raise ValueError('Halt notice changed during audit')
     result.update({
         'status': diagnostic['status'],
         'unchanged_input_issues': diagnostic['issues'],
         'input_source_sha256': diagnostic['source_sha256'],
-        'halt_reference_sha256': sha256(reference_path),
+        'halt_reference_sha256': digest,
         'halt_source': reference['source'],
         'halt_source_published': reference['published'],
         'limits': 'Retrospective temporal overlap only. Known halts are not exhaustive or '
@@ -74,7 +80,7 @@ def main():
     try:
         result = audit_halts()
         rendered = json.dumps(result, indent=2, allow_nan=False)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError, RecursionError):
         # Timestamp/JSON parsers can embed private reference values in errors.
         print(json.dumps({'status': 'review_required',
                           'issues': ['invalid_or_unreadable_halt_evidence']}))

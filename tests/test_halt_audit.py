@@ -70,7 +70,9 @@ def test_cli_keeps_original_failure_even_when_all_gaps_overlap(tmp_path, monkeyp
     assert json.loads(capsys.readouterr().out)['unchanged_input_issues'] == ['missing_regular_minutes']
 
 
-@pytest.mark.parametrize('failure', ['private_timestamp', 'malformed_json', 'missing_reference'])
+@pytest.mark.parametrize('failure', [
+    'private_timestamp', 'malformed_json', 'missing_reference', 'duplicate', 'precision', 'offset', 'deep', 'overflow',
+])
 def test_cli_sanitizes_invalid_halt_reference(tmp_path, failure):
     import json
     import subprocess
@@ -82,7 +84,18 @@ def test_cli_sanitizes_invalid_halt_reference(tmp_path, failure):
     reference = {'source': 'https://example.test/synthetic', 'published': '2021-03-31',
                  'halts': [gap(start=marker)]}
     if failure != 'missing_reference':
-        path.write_text(marker if failure == 'malformed_json' else json.dumps(reference))
+        raw = json.dumps(reference)
+        if failure == 'duplicate':
+            raw = raw.replace('"halts":', '"halts": [], "halts":').replace(marker, '2020-03-09T13:34:00Z')
+        elif failure == 'precision':
+            raw = raw.replace(marker, '2020-03-09T13:34:00.0000000001Z')
+        elif failure == 'offset':
+            raw = raw.replace(marker, '2020-03-09T14:34:00+00:60')
+        elif failure == 'overflow':
+            raw = raw.replace(marker, '2020-03-09T13:34:00Z').replace('{', '{"extra": 1e500,', 1)
+        elif failure == 'deep':
+            raw = '[' * 2000 + ']' * 2000
+        path.write_text(marker if failure == 'malformed_json' else raw)
     script = r'''
 import socket, sys
 from pathlib import Path
@@ -110,3 +123,24 @@ raise SystemExit(audit.main())
     assert result.stderr == ''
     assert marker not in result.stdout and str(tmp_path) not in result.stdout
     assert before == {p: p.read_bytes() for p in before}
+
+
+def test_changed_halt_notice_cannot_supply_a_different_digest(tmp_path, monkeypatch, capsys):
+    import json
+    from cash_cow.intraday import halt_audit
+    path = tmp_path/'configs/historical_mwcb_2020.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps({'source': 'https://example.test', 'published': '2021-03-31', 'halts': [gap()]}))
+    diagnostic = {'status': 'review_required', 'issues': ['missing_regular_minutes'],
+                  'missing_intervals': [gap()], 'source_sha256': {}}
+    monkeypatch.setattr(halt_audit, 'audit_cache', lambda root: diagnostic)
+    original_audit = halt_audit.audit_halts
+    monkeypatch.setattr(halt_audit, 'audit_halts', lambda: original_audit(tmp_path))
+
+    def race(gaps, halts):
+        path.write_text('PRIVATE_CHANGED')
+        return classify_gaps(gaps, halts)
+
+    monkeypatch.setattr(halt_audit, 'classify_gaps', race)
+    assert halt_audit.main() == 2
+    assert json.loads(capsys.readouterr().out)['issues'] == ['invalid_or_unreadable_halt_evidence']

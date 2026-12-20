@@ -7,32 +7,16 @@ import math
 import os
 import re
 import stat
-from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
+from .evidence_clock import instant
 from .input_audit import _unique_fields
-
-# pandas can silently discard digits beyond nanoseconds, moving a request
-# boundary or a trade onto the wrong side of an inclusive start.
-_TIMESTAMP = re.compile(
-    r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
-    r'(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])'
-)
-
-
-def _instant(value):
-    if not isinstance(value, datetime) and (not isinstance(value, str) or not _TIMESTAMP.fullmatch(value)):
-        raise ValueError('Invalid probe timestamp')
-    at = pd.Timestamp(value)
-    if pd.isna(at) or at.tz is None:
-        raise ValueError('Probe timestamp requires a timezone')
-    return at
 
 
 def _interval(start, end):
-    start, end = _instant(start), _instant(end)
+    start, end = instant(start), instant(end)
     if (not pd.Timestamp('2016-01-01', tz='UTC') <= start < end
             or end > pd.Timestamp('2025-01-01', tz='UTC')
             or end-start > pd.Timedelta(hours=1)):
@@ -57,7 +41,7 @@ def summarize_response(body, start, end):
     previous = None
     metadata_groups = Counter()
     for row in rows:
-        at = _instant(row['t'])
+        at = instant(row['t'])
         if not start <= at < end or (previous is not None and at < previous):
             raise ValueError('Trade timestamp outside interval or unordered')
         for field in ('p', 's'):
@@ -112,7 +96,7 @@ def read_evidence(path, seen=None):
 def audit_snapshot(manifest_path, now=None):
     """Verify private response hashes and request metadata without networking."""
     manifest_path = Path(manifest_path)
-    now = pd.Timestamp.now(tz='UTC') if now is None else _instant(now)
+    now = pd.Timestamp.now(tz='UTC') if now is None else instant(now)
     identities = set()
     manifest_raw = read_evidence(manifest_path, identities)
     manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
@@ -134,7 +118,7 @@ def audit_snapshot(manifest_path, now=None):
         if type(probe['http_status']) is not int or probe['http_status'] != 200:
             raise ValueError('Probe response was not successful')
         _, end = _interval(probe['start'], probe['end_exclusive'])
-        if not end <= _instant(probe['observed_at']) <= now:
+        if not end <= instant(probe['observed_at']) <= now:
             raise ValueError('Invalid observation timestamp')
         if not re.fullmatch('[0-9a-f]{64}', probe['response_sha256']):
             raise ValueError('Invalid probe response hash')
