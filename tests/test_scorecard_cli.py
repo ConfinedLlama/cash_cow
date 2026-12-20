@@ -284,3 +284,113 @@ def test_quote_eligibility_keeps_provider_nanoseconds(quote_time, usable):
     result = execution_counts(state)
     assert result['orders_with_fills'] == 2
     assert result['orders_with_usable_reference_quote'] == usable
+
+
+def order_fixture(root, *, minimal=False):
+    from test_scorecard import execution_fixture
+
+    write_fixture(root)
+    orders = execution_fixture()['orders']
+    if not minimal:
+        for key, order in orders.items():
+            for record in (order['payload'], order['broker']):
+                record['extended_hours'] = False
+                if key == 'entry':
+                    record['limit_price'] = '102'
+                else:
+                    record['type'] = 'market'
+            order['broker']['id'] = 'private-marker-' + key
+    return orders
+
+
+def score_orders(root, orders):
+    path = root / 'data/telemetry/paper_ai_v1/state.json'
+    state = json.loads(path.read_bytes())
+    state['orders'] = orders
+    raw = json.dumps(state).encode()
+    path.write_bytes(raw)
+    result = run_cli(root, 'none')
+    assert path.read_bytes() == raw
+    assert 'private-marker' not in result.stdout + result.stderr
+    return result
+
+
+@pytest.mark.parametrize('change', [
+    'duplicate_id', 'duplicate_uuid', 'blank_id', 'invalid_client_id', 'blank_status',
+    'zero_with_price', 'rejected_with_fill', 'canceled_complete', 'expired_complete',
+    'different_request', 'overfill', 'underflow', 'partial_zero', 'partial_complete',
+    'after_hours', 'mismatch_limit', 'price_above_limit', 'missing_term', 'legacy_invalid',
+])
+def test_cli_refuses_contradictory_order_evidence(tmp_path, change):
+    orders = order_fixture(tmp_path, minimal=change == 'legacy_invalid')
+    buy, sell = orders['entry']['broker'], orders['exit']['broker']
+    if change == 'duplicate_id':
+        sell['id'] = buy['id']
+    elif change == 'duplicate_uuid':
+        buy['id'] = 'abcdef00-0000-4000-8000-000000000001'
+        sell['id'] = buy['id'].upper()
+    elif change == 'blank_id':
+        sell['id'] = ' '
+    elif change == 'invalid_client_id':
+        orders[' '] = orders.pop('exit')
+        orders[' ']['payload']['client_order_id'] = sell['client_order_id'] = ' '
+    elif change == 'blank_status':
+        sell['status'] = ' '
+    elif change == 'zero_with_price':
+        sell['filled_qty'] = '0'
+    elif change in ('rejected_with_fill', 'legacy_invalid'):
+        sell['status'] = 'rejected'
+    elif change == 'canceled_complete':
+        buy['status'] = 'canceled'
+    elif change == 'expired_complete':
+        buy['status'] = 'expired'
+    elif change == 'different_request':
+        buy['qty'] = '2.000000000000000001'
+    elif change == 'overfill':
+        buy['filled_qty'] = '2.000000000000000001'
+    elif change == 'underflow':
+        sell.update(filled_qty='1e-520', filled_avg_price=None)
+    elif change == 'partial_zero':
+        sell.update(status='partially_filled', filled_qty='0', filled_avg_price=None)
+    elif change == 'partial_complete':
+        buy['status'] = 'partially_filled'
+    elif change == 'after_hours':
+        sell['extended_hours'] = True
+    elif change == 'mismatch_limit':
+        buy['limit_price'] = '102.00000000000000001'
+    elif change == 'price_above_limit':
+        buy['filled_avg_price'] = '102.00000000000000001'
+    elif change == 'missing_term':
+        del buy['limit_price']
+    result = score_orders(tmp_path, orders)
+    assert result.returncode == 2 and not result.stdout
+    assert 'Scorecard evidence changed or is unverifiable' in result.stderr
+    assert 'Traceback' not in result.stderr
+
+
+@pytest.mark.parametrize('case', ['minimal', 'opaque_ids', 'expired', 'rejected', 'partial', 'pending'])
+def test_cli_preserves_legacy_and_valid_cumulative_executions(tmp_path, case):
+    orders = order_fixture(tmp_path, minimal=case == 'minimal')
+    sell = orders['exit']['broker']
+    if case == 'opaque_ids':
+        sell['id'] = orders['entry']['broker']['id'].upper()
+    elif case == 'expired':
+        sell['status'] = 'expired'
+    elif case == 'rejected':
+        sell.update(status='rejected', filled_qty='0', filled_avg_price=None)
+    elif case == 'partial':
+        sell['status'] = 'partially_filled'
+    elif case == 'pending':
+        del orders['exit']['broker']
+
+    result = score_orders(tmp_path, orders)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    counts = report['executions']
+    has_sale = case not in ('pending', 'rejected')
+    assert counts['durable_intents'] == 2
+    assert counts['broker_responses'] == (1 if case == 'pending' else 2)
+    assert counts['orders_with_fills'] == (2 if has_sale else 1)
+    assert counts['filled_notional_usd'] == (301 if has_sale else 202)
+    assert counts['modeled_fill_cost_usd'] == pytest.approx(.8602 if has_sale else .4404)
+    assert report['nonterminal_order_intents'] == int(case in ('partial', 'pending'))

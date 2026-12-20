@@ -15,7 +15,7 @@ from cash_cow.evidence_json import decode_object
 from cash_cow.packet_research.clocks import provider_timestamp, timestamp
 from .client import PaperClient, iso
 from . import attendance, decision_audit, health
-from .broker_audit import finite
+from .broker_audit import checked_orders, finite
 from .ai import SCHEMA
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,31 +39,17 @@ def execution_counts(state, capital=2000, max_quote_age_seconds=60):
               'orders_with_usable_reference_quote': 0,
               'orders_without_usable_reference_quote': 0}
     shortfall, reference_notional = 0.0, 0.0
-    for cid, order in orders.items():
-        payload = order['payload']
-        side = payload['side']
-        requested = finite(payload['qty'])
-        if (side not in ('buy', 'sell') or requested <= 0 or payload['client_order_id'] != cid
-                or payload['symbol'] != 'SPY' or payload['type'] not in ('limit', 'market')
-                or payload['time_in_force'] != 'day'):
-            raise ValueError('Invalid intent')
+    for order, issues in checked_orders(orders, allow_legacy_terms=True):
+        if issues:
+            raise ValueError('Unverifiable execution terms')
         broker = order.get('broker')
         if broker is None:
             continue  # Intent persisted before POST is not an acknowledged order.
-        if any(broker.get(k) != payload[k] for k in ('client_order_id', 'side', 'symbol', 'type', 'time_in_force')):
-            raise ValueError('Intent and broker response disagree')
+        side = order['payload']['side']
         filled = finite(broker['filled_qty'])
-        if not 0 <= filled <= requested or finite(broker['qty']) != requested:
-            raise ValueError('Invalid cumulative fill')
-        if not isinstance(broker.get('status'), str) or not broker['status']:
-            raise ValueError('Missing broker status')
-        if broker['status'] == 'filled' and filled != requested:
-            raise ValueError('Filled status disagrees with cumulative quantity')
         result['broker_responses'] += 1
         if filled:
             price = finite(broker['filled_avg_price'])
-            if price <= 0:
-                raise ValueError('Invalid fill price')
             result['orders_with_fills'] += 1
             result[f'filled_{side}_orders'] += 1
             result[f'filled_{side}_quantity'] += filled

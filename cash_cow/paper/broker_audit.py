@@ -58,10 +58,37 @@ def _execution_number(value):
     return exact
 
 
-def _execution_issues(payload, broker):
-    """Check the registered regular-hours limit entry or market exit."""
+def _execution_issues(payload, broker, *, allow_legacy_terms):
+    """Enforce cumulative fills independently of optional legacy pricing terms."""
     issues = []
     requested = _execution_number(payload['qty'])
+    filled = _execution_number(broker['filled_qty'])
+    if _execution_number(broker['qty']) != requested or not 0 <= filled <= requested:
+        raise ValueError('invalid_fill')
+    status = broker['status']
+    if status == 'filled' and filled != requested:
+        raise ValueError('Filled status disagrees with cumulative quantity')
+    if ((status == 'rejected' and filled != 0)
+            or (status in ('canceled', 'expired') and filled == requested)):
+        raise ValueError('terminal_fill_quantity_mismatch')
+    if status == 'partially_filled' and not 0 < filled < requested:
+        issues.append('partial_fill_quantity_mismatch')
+    if not status or status != status.strip():
+        issues.append('invalid_status')
+    if filled:
+        price = _execution_number(broker['filled_avg_price'])
+        if price <= 0:
+            raise ValueError('invalid_price')
+    elif broker.get('filled_avg_price') is not None:
+        raise ValueError('price_without_fill')
+
+    # Only the offline scorecard supports older, minimal records. Supplied
+    # terms on either side always require the full registered checks.
+    if allow_legacy_terms and all(
+        'extended_hours' not in row and 'limit_price' not in row for row in (payload, broker)
+    ):
+        return issues
+
     buy = payload['side'] == 'buy'
     if payload['type'] != ('limit' if buy else 'market') or payload.get('extended_hours') is not False:
         issues.append('unregistered_order_terms')
@@ -80,25 +107,41 @@ def _execution_issues(payload, broker):
     elif broker.get('limit_price') is not None:
         issues.append('unexpected_market_order_limit')
 
-    filled = _execution_number(broker['filled_qty'])
-    if _execution_number(broker['qty']) != requested or not 0 <= filled <= requested:
-        raise ValueError('invalid_fill')
-    # For this trial's quantity-based orders a cancellation or expiry can
-    # retain earlier partial executions, but must leave some shares unfilled.
-    status = broker['status']
-    if ((status == 'filled' and filled != requested)
-            or (status == 'rejected' and filled != 0)
-            or (status in ('canceled', 'expired') and filled == requested)):
-        raise ValueError('terminal_fill_quantity_mismatch')
-    if filled:
-        price = _execution_number(broker['filled_avg_price'])
-        if price <= 0:
-            raise ValueError('invalid_price')
-        if buy and price > limit:
-            issues.append('average_fill_above_buy_limit')
-    elif broker.get('filled_avg_price') is not None:
-        raise ValueError('price_without_fill')
+    if filled and buy and price > limit:
+        issues.append('average_fill_above_buy_limit')
     return issues
+
+
+def checked_orders(orders, *, allow_legacy_terms=False):
+    """Yield each intent and any term issues after checking identity and quantities."""
+    if not isinstance(orders, dict):
+        raise ValueError('Malformed order ledger')
+    broker_ids = set()
+    for cid, order in orders.items():
+        _identifier(cid)
+        payload = order['payload']
+        if (payload['client_order_id'] != cid or payload['symbol'] != 'SPY'
+                or payload['side'] not in {'buy', 'sell'} or payload['type'] not in {'market', 'limit'}
+                or payload['time_in_force'] != 'day' or finite(payload['qty']) <= 0):
+            raise ValueError('Invalid intent')
+        broker = order.get('broker')
+        if broker is None:
+            yield order, []
+            continue
+        if not isinstance(broker, dict):
+            raise ValueError('invalid_order')
+        if any(broker.get(k) != payload[k] for k in ('client_order_id', 'symbol', 'side', 'type', 'time_in_force')):
+            raise ValueError('intent_response_mismatch')
+        # Older snapshots can omit the broker ID. When present, it must
+        # identify one order only, even if the fills net to zero.
+        if 'id' in broker:
+            broker_id = _broker_identity(broker['id'])
+            if broker_id in broker_ids:
+                raise ValueError('duplicate_broker_id')
+            broker_ids.add(broker_id)
+        if not isinstance(broker['status'], str):
+            raise ValueError('invalid_status')
+        yield order, _execution_issues(payload, broker, allow_legacy_terms=allow_legacy_terms)
 
 
 def assess(state, config, account, positions, open_orders):
@@ -134,33 +177,10 @@ def assess(state, config, account, positions, open_orders):
         if len(open_orders) >= 500:
             issues.append('open_inventory_may_be_truncated')
         pending = 0
-        broker_ids = set()
-        for cid, order in state['orders'].items():
-            _identifier(cid)
-            payload = order['payload']
-            if (payload['client_order_id'] != cid or payload['symbol'] != 'SPY'
-                    or payload['side'] not in {'buy', 'sell'} or payload['type'] not in {'market', 'limit'}
-                    or payload['time_in_force'] != 'day' or finite(payload['qty']) <= 0):
-                raise ValueError('invalid_intent')
+        for order, order_issues in checked_orders(state['orders']):
+            issues.extend(order_issues)
             broker = order.get('broker')
-            if broker is None:
-                pending += 1
-                continue
-            if not isinstance(broker, dict):
-                raise ValueError('invalid_order')
-            if any(broker.get(k) != payload[k] for k in ('client_order_id', 'symbol', 'side', 'type', 'time_in_force')):
-                raise ValueError('intent_response_mismatch')
-            # Older snapshots can omit the broker ID. When present, it must
-            # identify one order only, even if the fills net to zero.
-            if 'id' in broker:
-                broker_id = _broker_identity(broker['id'])
-                if broker_id in broker_ids:
-                    raise ValueError('duplicate_broker_id')
-                broker_ids.add(broker_id)
-            issues.extend(_execution_issues(payload, broker))
-            if not isinstance(broker['status'], str):
-                raise ValueError('invalid_status')
-            if broker['status'] not in TERMINAL:
+            if broker is None or broker['status'] not in TERMINAL:
                 pending += 1
         result['pending_intents'] = pending
         if pending:
