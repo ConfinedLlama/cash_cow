@@ -1,7 +1,7 @@
 """Measure hindsight from attaching final article revisions to saved packet IDs."""
 import argparse
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -25,9 +25,9 @@ def compare(directory):
         manifest.append((str(path.relative_to(directory)), hashlib.sha256(raw).hexdigest()))
         record = decode_object(raw)
         if path.parent.name == 'news':
-            _, seen, item = revision(path, record, now)
+            published, seen, item = revision(path, record, now)
             updated = provider_timestamp(record['metadata']['updated_at'])
-            archive[item['id']].append((seen, updated, item))
+            archive[item['id']].append((seen, updated, item, published))
         else:
             packets.append(record)
 
@@ -35,12 +35,63 @@ def compare(directory):
     if digest != verified['manifest_sha256']:
         raise ValueError('different_source_bytes')
     result = _measure(archive, packets)
+    freshness = _freshness(archive, packets)
     after = audit(directory, now=now)
     if after != verified or result['appearances'] != verified['counts']['matched_items']:
         raise ValueError('archive_changed')
     return dict(as_of=now.isoformat(), manifest_sha256=digest, counts=dict(result),
-                limits='Final observations are a retrospective control. Poll start does not prove receipt. '
+                freshness=freshness, freshness_minutes=15,
+                limits='Freshness includes the lower boundary for each saved revision. '
+                       'Final observations are a retrospective control. Poll start does not prove receipt. '
                        'Tied latest observations count toward exposure but have no chosen revision.')
+
+
+def _freshness(archive, packets):
+    """Measure the three clocks of the saved revisions without choosing among ties."""
+    names = ('all', 'published', 'updated', 'observed', 'observed_older_publication',
+             'updated_older_publication', 'observed_older_update', 'older_on_all_clocks')
+    groups = {group: {name: dict(appearances=0, articles=set(), packets=set(), cited=0)
+                      for name in names}
+              for group in ('all_packets', 'gap_packets')}
+    for index, packet in enumerate(packets):
+        ctx = packet['context']
+        cutoff = timestamp(ctx['as_of'])
+        start = (cutoff - timedelta(hours=4), 0)
+        lower = (cutoff - timedelta(minutes=15), 0)
+        cited = set(packet['proposal']['news_ids'])
+        subsets = [groups['all_packets']]
+        if ctx['news_health']['coverage_gap']:
+            subsets.append(groups['gap_packets'])
+        for item in ctx['news']:
+            key = item['id']
+            matches = [(seen, update, publication)
+                       for seen, update, projected, publication in archive[key]
+                       if projected == item and start <= publication <= (cutoff, 0) and seen <= cutoff]
+            if len(matches) != 1:
+                raise ValueError('ambiguous_saved_revision')
+            seen, update, publication = matches[0]
+            # The revision validator already requires publication <= update <= observation.
+            published = publication >= lower
+            updated = update >= lower
+            observed = (seen, 0) >= lower
+            flags = dict(all=True, published=published, updated=updated, observed=observed,
+                         observed_older_publication=observed and not published,
+                         updated_older_publication=updated and not published,
+                         observed_older_update=observed and not updated,
+                         older_on_all_clocks=not observed)
+            for subset in subsets:
+                for name, include in flags.items():
+                    if include:
+                        row = subset[name]
+                        row['appearances'] += 1
+                        row['articles'].add(key)
+                        row['packets'].add(index)
+                        row['cited'] += key in cited
+    for subset in groups.values():
+        for row in subset.values():
+            for field in ('articles', 'packets'):
+                row[field] = len(row[field])
+    return groups
 
 
 def _measure(archive, packets):
@@ -82,7 +133,7 @@ def _measure(archive, packets):
             counts['later_cited'] += key in cited
             counts['later_in_gap_packets'] += gap
             if len(choices) == 1:
-                _, updated, projected = choices[0]
+                _, updated, projected, _ = choices[0]
                 counts['provider_update_after_cutoff'] += updated > (cutoff, 0)
                 for field in fields:
                     counts[f'changed_{field}'] += projected[field] != item[field]

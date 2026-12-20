@@ -83,3 +83,65 @@ def test_cli_returns_no_counts_for_unverifiable_inputs(tmp_path, monkeypatch, ca
 
         monkeypatch.setattr(study, '_measure', change)
     assert run(tmp_path, monkeypatch, capsys, 2) == {'status': 'unverifiable_revision_comparison'}
+
+
+def test_ages_keep_repeated_appearances_and_gap_subset_distinct(tmp_path, monkeypatch, capsys):
+    path = setup_packet(tmp_path)
+    later(tmp_path, 'private change', NOW.isoformat())
+    second = json.loads(path.read_bytes())
+    second['context']['news_health']['coverage_gap'] = False
+    second['proposal']['news_ids'] = []
+    (path.parent / 'second.json').write_text(json.dumps(second))
+    stats = run(tmp_path, monkeypatch, capsys)['freshness']
+    all_rows = dict(appearances=2, articles=1, packets=2, cited=1)
+    for name in ['all', 'observed', 'updated', 'observed_older_publication', 'updated_older_publication']:
+        assert stats['all_packets'][name] == all_rows
+        assert stats['gap_packets'][name] == dict(appearances=1, articles=1, packets=1, cited=1)
+    for name in ['published', 'observed_older_update', 'older_on_all_clocks']:
+        assert not any(stats['all_packets'][name].values())
+
+
+@pytest.mark.parametrize('instant,fresh', [
+    ('13:44:59.999999999', 0), ('13:45:00', 1), ('13:45:00.000000001', 1),
+])
+def test_age_boundary_includes_exact_cutoff_minus_fifteen(tmp_path, monkeypatch, capsys, instant, fresh):
+    path = setup_packet(tmp_path)
+    original, = (tmp_path / 'news').glob('*.json')
+    record = json.loads(original.read_bytes())
+    clock = '2024-05-06T' + instant + 'Z'
+    record['metadata'].update(created_at=clock, updated_at=clock)
+    digest = hashlib.sha256(json.dumps(record['metadata'], sort_keys=True).encode()).hexdigest()
+    record['sha256'] = digest
+    renamed = original.with_name(digest + '.json')
+    original.rename(renamed)
+    renamed.write_text(json.dumps(record))
+    row = study.revision(renamed, record, NOW)[2]
+    saved = json.loads(path.read_bytes())
+    saved['context']['news'] = [row]
+    path.write_text(json.dumps(saved))
+    stats = run(tmp_path, monkeypatch, capsys)['freshness']['all_packets']
+    assert stats['published']['cited'] == stats['updated']['cited'] == fresh
+    assert stats['observed_older_update']['cited'] == 1 - fresh
+    assert stats['observed']['cited'] == 1
+
+
+def test_poll_start_boundary_and_old_packet(tmp_path):
+    packet(tmp_path, [story(tmp_path, 1, minutes=15), story(tmp_path, 2, minutes=16)])
+    path = tmp_path / 'ai_decisions/fixture.json'
+    saved = json.loads(path.read_bytes())
+    saved['proposal'] = {'news_ids': ['2']}
+    path.write_text(json.dumps(saved))
+    values = study.compare(tmp_path)['freshness']['all_packets']
+    assert values['observed']['appearances'] == values['older_on_all_clocks']['cited'] == 1
+    assert values['all'] == dict(appearances=2, articles=2, packets=1, cited=1)
+
+
+def test_refuse_two_raw_revisions_with_identical_display(tmp_path, monkeypatch, capsys):
+    setup_packet(tmp_path)
+    original, = (tmp_path / 'news').glob('*.json')
+    record = json.loads(original.read_bytes())
+    record['metadata']['created_at'] = '2024-05-06T12:00:00.000000001Z'
+    digest = hashlib.sha256(json.dumps(record['metadata'], sort_keys=True).encode()).hexdigest()
+    record['sha256'] = digest
+    original.with_name(digest + '.json').write_text(json.dumps(record))
+    assert run(tmp_path, monkeypatch, capsys, 2) == {'status': 'unverifiable_revision_comparison'}
