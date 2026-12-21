@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import sys
 
@@ -60,8 +59,25 @@ def forbidden(*a,**k): raise AssertionError('network forbidden')
 socket.socket.connect=forbidden
 socket.create_connection=forbidden
 original=module.scorecard.build_report
+read=Path.read_bytes
+close_reads=0
+built=False
+def transient(path):
+    global close_reads,built
+    raw=read(path)
+    if path==root/'closeout.json':
+        close_reads+=1
+        if race=='transient_closeout' and close_reads==2:
+            return raw[:-1]+b', "unexpected":"PRIVATE_MARKER"}'
+    if path==root/'configs/paper_ai_v1.json' and built and race=='transient_configuration':
+        built=False
+        return raw+b' '
+    return raw
+Path.read_bytes=transient
 def build(*a,**k):
+    global built
     result=original(*a,**k)
+    built=True
     if race=='reference':
         path=root/'reference.json'
         path.write_bytes(path.read_bytes()+b'\\n')
@@ -139,13 +155,20 @@ def test_cli_rejects_inconsistent_retained_claims_with_fresh_evidence(tmp_path, 
     make_fixture(tmp_path)
     path = tmp_path/'closeout.json'
     retained = json.loads(path.read_text())
-    if case == 'removed_row': retained['sessions'].pop()
-    elif case == 'zero_missing_return': retained['sessions'][1]['paper_accounting_return'] = 0
-    elif case == 'filled_order': retained['executions']['orders_with_fills'] = 1
-    elif case == 'decision_count': retained['decisions']['unique_completed'] = 1
-    elif case == 'monthly_claim': retained['complete_month_metrics']['worst_month'] = 0
-    elif case == 'extended_window': retained['window']['end'] = '2026-12-03'
-    elif case == 'partial_return': retained['partial_accounting']['observed_return'] = 0
+    if case == 'removed_row':
+        retained['sessions'].pop()
+    elif case == 'zero_missing_return':
+        retained['sessions'][1]['paper_accounting_return'] = 0
+    elif case == 'filled_order':
+        retained['executions']['orders_with_fills'] = 1
+    elif case == 'decision_count':
+        retained['decisions']['unique_completed'] = 1
+    elif case == 'monthly_claim':
+        retained['complete_month_metrics']['worst_month'] = 0
+    elif case == 'extended_window':
+        retained['window']['end'] = '2026-12-03'
+    elif case == 'partial_return':
+        retained['partial_accounting']['observed_return'] = 0
     path.write_text(json.dumps(retained))
     # Pinning a synthetic original must not bypass independent semantic checks.
     pin = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -182,13 +205,32 @@ def test_cli_rejects_internally_inconsistent_unique_decision_denominator(tmp_pat
 def test_cli_missing_or_unverifiable_evidence_never_discloses_private_text(tmp_path, case):
     pin = make_fixture(tmp_path)
     directory = tmp_path/'data/telemetry/paper_ai_v1'
-    if case == 'missing_file': (tmp_path/'reference.json').unlink()
-    elif case == 'corrupt_decision': (directory/'ai_decisions/bad.json').write_text('PRIVATE_MARKER')
+    if case == 'missing_file':
+        (tmp_path/'reference.json').unlink()
+    elif case == 'corrupt_decision':
+        (directory/'ai_decisions/bad.json').write_text('PRIVATE_MARKER')
     else:
         value = json.loads((directory/'sessions.json').read_text())
         value['sessions'] = []
         (directory/'sessions.json').write_text(json.dumps(value))
     result = cli(tmp_path, pin)
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout)['status'] == 'review_required'
+    assert 'PRIVATE_MARKER' not in result.stdout
+
+
+@pytest.mark.parametrize('case', ['transient_closeout', 'transient_configuration',
+                                  'duplicate_closeout_field', 'nonfinite_closeout_field'])
+def test_cli_binds_parsed_bytes_and_refuses_ambiguous_closeout(tmp_path, case):
+    pin = make_fixture(tmp_path)
+    if case.endswith('_field'):
+        path = tmp_path / 'closeout.json'
+        extra = (b'"trial":"PRIVATE_MARKER"' if case.startswith('duplicate')
+                 else b'"PRIVATE_MARKER":1e400')
+        raw = b'{' + extra + b',' + path.read_bytes()[1:]
+        path.write_bytes(raw)
+        pin = hashlib.sha256(raw).hexdigest()
+    result = cli(tmp_path, pin, case)
     assert result.returncode == 2 and not result.stderr
     assert json.loads(result.stdout)['status'] == 'review_required'
     assert 'PRIVATE_MARKER' not in result.stdout

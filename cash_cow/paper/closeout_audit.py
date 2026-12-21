@@ -38,6 +38,14 @@ def source_hashes(root, calendar, snapshot, closeout):
     return result
 
 
+def _bound_object(path, hashes):
+    """Require the bytes being decoded to match the initial inventory."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != hashes[path]:
+        raise ValueError('changed_comparison_input')
+    return decode_object(raw)
+
+
 def compare(current, retained, configuration_hash):
     """Compare fields with stable meanings, ignoring changing freshness clocks."""
     issues = []
@@ -149,13 +157,13 @@ def audit(root, calendar, snapshot=None, closeout=None, now=None):
     before = source_hashes(root, calendar, snapshot, closeout)
     if before[closeout] != CLOSEOUT_SHA256:
         return {'status': 'review_required', 'issues': ['retained_closeout_changed']}
-    retained = json.loads(closeout.read_bytes())
+    retained = _bound_object(closeout, before)
     if timestamp(retained['recorded_at']) > now:
         raise ValueError('closeout_not_yet_observed')
     current = scorecard.build_report(snapshot, calendar, root, now)
     # The retained broker audit hashes canonical configuration content, not file
     # formatting. Raw bytes still participate in the before/after race check.
-    configuration = json.loads((root/'configs/paper_ai_v1.json').read_bytes())
+    configuration = _bound_object(root/'configs/paper_ai_v1.json', before)
     configuration_hash = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
     issues = compare(current, retained, configuration_hash)
     diagnostic = None
