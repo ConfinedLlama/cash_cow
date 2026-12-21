@@ -86,6 +86,8 @@ def test_offline_cli_preserves_early_close_and_refuses_incomplete_comparisons(
     assert not output.err and 'private' not in output.out and str(tmp_path) not in output.out
     report = json.loads(output.out)
     if case == 'ok':
+        assert report['venue_pairs']['controls']['counts']['not_two_records'] == 1
+        assert report['venue_pairs']['flagged']['median_ns'] is None
         assert report['groups']['flagged']['p_reference_only'] == 1
         assert report['groups']['controls']['p_neither'] == 1
         assert report['unchanged_input_issues'] == ['daily_close_difference_exceeds_10bps']
@@ -119,3 +121,35 @@ def test_no_eligible_record_is_distinct_from_a_price_that_matches_neither_close(
     assert result['first_neither_last_neither'] == result['same_endpoint_price'] == 1
     assert result['recurrent_price'] == result['multiple_timestamps'] == 0
     assert module.sequence_counts(rows, 105, 105)['first_both_last_both'] == 1
+
+
+def test_pair_audit_retains_price_precision_size_direction_and_trade_id_scope():
+    from decimal import Decimal
+
+    first = dict(t='2020-03-09T20:00:00.000000001Z', x='P', p=Decimal('100.001'),
+                 c=['6', 'X'], z='B', s=100, i=12)
+    second = dict(first, t='2020-03-09T16:00:00.000000002-04:00', c=['X', '6'])
+    unrelated = [dict(first, c=['M']), dict(first, x='A')]
+    assert module.venue_pair([second, *unrelated, first]) == module.venue_pair([first, second])
+    pairs = [module.venue_pair([first, row]) for row in [
+        second, dict(second, p=Decimal('100.002')), dict(second, s=101), dict(second, i=13, s=99)]]
+    result = module.pair_summary(pairs)
+    counts = result['counts']
+    assert counts['sessions'] == counts['ordered_pairs'] == counts['equal_conditions'] == counts['equal_tape'] == 4
+    assert counts['equal_price'] == 3 and counts['equal_size'] == 2
+    assert counts['same_id_unchanged'] == counts['different_id'] == 1 and counts['same_id_changed'] == 2
+    assert counts['larger_second'] == counts['smaller_second'] == 1
+    assert result['median_ns'] == result['min_ns'] == result['max_ns'] == 1
+
+
+def test_unresolved_pairs_do_not_gain_an_order_from_file_position():
+    one = dict(t='2020-03-09T20:00:00Z', x='P', c=['6'], p=10, s=50, i=1)
+    two = dict(one, t='2020-03-09T20:00:00.000000002Z')
+    cases = [[], [one], [one, one], [one, two, one]]
+    summary = module.pair_summary([module.venue_pair(rows) for rows in cases])
+    assert summary['counts'] == {'sessions': 4, 'not_two_records': 3, 'tied_records': 1}
+    assert summary['min_ns'] is summary['median_ns'] is summary['max_ns'] is None
+    for bad in (True, '1', None, -1, 1.0):
+        assert module.venue_pair([one, dict(two, i=bad)])[0]['id_unavailable'] == 1
+    three = dict(two, t='2020-03-09T20:00:00.000000003Z')
+    assert module.pair_summary([module.venue_pair([one, row]) for row in (two, three)])['median_ns'] == 2.5

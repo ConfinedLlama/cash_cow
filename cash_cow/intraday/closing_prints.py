@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 
 import pandas as pd
 import pandas_market_calendars as mcal
@@ -108,6 +109,44 @@ def sequence_counts(rows, daily, reference):
     return counts
 
 
+def venue_pair(rows):
+    """Inspect the two code-P closing records on a date, without inferring executions."""
+    selected = [row for row in rows if row.get('x') == 'P' and '6' in (row.get('c') or [])]
+    if len(selected) != 2:
+        return Counter(not_two_records=1), None
+    a, b = sorted(selected, key=lambda row: pd.Timestamp(row['t']))
+    delay = (pd.Timestamp(b['t']) - pd.Timestamp(a['t'])).value
+    if not delay:
+        return Counter(tied_records=1), None
+    price_equal = a['p'] == b['p']
+    size_equal = a['s'] == b['s']
+    stats = Counter(ordered_pairs=1, equal_price=int(price_equal), equal_size=int(size_equal),
+                    larger_second=int(a['s'] < b['s']), smaller_second=int(a['s'] > b['s']),
+                    equal_conditions=int(set(a['c']) == set(b['c'])),
+                    equal_tape=int(a.get('z') is not None and a['z'] == b.get('z')))
+    ids = a.get('i'), b.get('i')
+    if (type(ids[0]) is not type(ids[1]) or
+            not all((type(i) is int and i >= 0) or (isinstance(i, str) and i.strip()) for i in ids)):
+        stats['id_unavailable'] += 1
+    elif ids[0] != ids[1]:
+        stats['different_id'] += 1
+    elif price_equal and size_equal:
+        stats['same_id_unchanged'] += 1
+    else:
+        stats['same_id_changed'] += 1
+    return stats, delay
+
+
+def pair_summary(pairs):
+    totals, delays = Counter(sessions=len(pairs)), []
+    for counts, delay in pairs:
+        totals.update(counts)
+        if delay is not None:
+            delays.append(delay)
+    return dict(counts=totals, min_ns=min(delays, default=None),
+                median_ns=median(delays) if delays else None, max_ns=max(delays, default=None))
+
+
 def bound_json(path, expected):
     raw = read_evidence(path)
     if hashlib.sha256(raw).hexdigest() != expected:
@@ -133,6 +172,7 @@ def audit(path, root=ROOT):
     reference = read_bound_csv(root, baseline, data/'SPY.csv', index_col=0, dtype=str)
     totals = {'flagged': Counter(), 'controls': Counter()}
     sequences = {key: Counter() for key in totals}
+    pairs_by_group = {key: [] for key in totals}
     for probe, verified in zip(manifest['probes'], snapshot['probes'], strict=True):
         start, end = pd.Timestamp(probe['start']), pd.Timestamp(probe['end_exclusive'])
         if start not in expected or end - start != pd.Timedelta(seconds=1) or not verified['pagination_complete']:
@@ -143,16 +183,19 @@ def audit(path, root=ROOT):
         closes = cents(daily.at[day, 'close']), cents(reference.at[day, 'Close'])
         totals[groups[day]].update(classify(rows, *closes))
         sequences[groups[day]].update(sequence_counts(rows, *closes))
+        pairs_by_group[groups[day]].append(venue_pair(rows))
     if expected or audit_snapshot(path) != snapshot:
         raise ValueError('Missing or changed probe evidence')
     verify_bindings(root, baseline)
     return {
-        'audit_version': 'closing_prints_v2', 'status': baseline['status'],
+        'audit_version': 'closing_prints_v3', 'status': baseline['status'],
         'sequences': sequences,
+        'venue_pairs': {key: pair_summary(group) for key, group in pairs_by_group.items()},
         'unchanged_input_issues': baseline['issues'], 'groups': totals,
         'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256'],
         'probe_manifest_sha256': snapshot['manifest_sha256'],
-        'limits': 'Cent agreement in one second only. Absent counter keys mean zero. '
+        'limits': 'Daily matches use cents. Venue pairs compare exact reported prices and sizes. '
+                  'Matching identifiers do not prove duplication. Absent counter keys mean zero. '
                   'Sequences use sets of all condition 6 prices at each endpoint timestamp. '
                   'The code-P subset is exploratory. No official price determination or data repair.',
     }
