@@ -145,3 +145,55 @@ def test_refuse_two_raw_revisions_with_identical_display(tmp_path, monkeypatch, 
     record['sha256'] = digest
     original.with_name(digest + '.json').write_text(json.dumps(record))
     assert run(tmp_path, monkeypatch, capsys, 2) == {'status': 'unverifiable_revision_comparison'}
+
+
+def test_citation_bounds_match_every_small_feasible_tie_ordering():
+    from itertools import combinations
+
+    for pool in range(1, 12):
+        for slots in range(1, min(8, pool) + 1):
+            for cited in range(slots + 1):
+                other = 8 - slots
+                chosen = set(range(cited))
+                kept = [chosen.intersection(ids) for ids in combinations(range(pool), slots)]
+                expected = (len(set.intersection(*kept)), min(map(len, kept)), max(map(len, kept)))
+                assert study.retention_bounds(other, cited, pool, slots) == tuple(other + v for v in expected)
+    with pytest.raises(ValueError):
+        study.retention_bounds(1, 3, 2, 1)
+
+
+@pytest.mark.parametrize('pool,lower,fixed', [(6, 4, 4), (7, 3, 1), (12, 1, 1)])
+def test_cli_measures_tie_bounds_per_distinct_cited_article(tmp_path, monkeypatch, capsys, pool, lower, fixed):
+    recent = [story(tmp_path, key, minutes=1) for key in (1, 2)]
+    tied = [story(tmp_path, key, minutes=2) for key in range(3, 3 + pool)]
+    story(tmp_path, 55, minutes=2, age=241)  # Outside the publication window.
+    story(tmp_path, 56, minutes=-1)  # Later observation.
+    story(tmp_path, 1, minutes=2)  # Superseded ID cannot pad the tie.
+    packet(tmp_path, recent + tied[:6])
+    path = tmp_path / 'ai_decisions/fixture.json'
+    data = json.loads(path.read_bytes())
+    data['proposal'] = {'news_ids': ['1', '1', '3', '4', '5']}
+    path.write_text(json.dumps(data))
+    result = run(tmp_path, monkeypatch, capsys)['citation_bounds']
+    stats = result['all_packets']
+    assert stats == result['gap_packets']
+    assert stats['individually_guaranteed'] == fixed
+    assert stats['individually_replaceable'] == 4 - fixed
+    assert stats['minimum_retained'] == lower
+    assert stats['maximum_retained'] == stats['saved'] == 4
+    assert stats['packets_losing_some'] == int(lower < 4)
+    assert stats['packets_losing_all'] == 0
+
+
+def test_citation_can_be_lost_only_at_a_contested_boundary(tmp_path, monkeypatch, capsys):
+    rows = [story(tmp_path, i) for i in range(9)]
+    packet(tmp_path, rows[:8])
+    path = tmp_path / 'ai_decisions/fixture.json'
+    data = json.loads(path.read_bytes())
+    data['proposal'] = {'news_ids': ['1']}
+    data['context']['news_health']['coverage_gap'] = False
+    path.write_text(json.dumps(data))
+    bounds = run(tmp_path, monkeypatch, capsys)['citation_bounds']
+    assert bounds['all_packets']['packets_losing_all'] == 1
+    assert bounds['all_packets']['minimum_retained'] == 0
+    assert not any(bounds['gap_packets'].values())

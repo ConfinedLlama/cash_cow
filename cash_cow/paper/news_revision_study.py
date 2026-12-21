@@ -36,14 +36,65 @@ def compare(directory):
         raise ValueError('different_source_bytes')
     result = _measure(archive, packets)
     freshness = _freshness(archive, packets)
+    bounds = _citation_bounds(archive, packets)
+    if (bounds['all_packets']['saved'] != result['cited']
+            or bounds['all_packets']['boundary_ties'] != verified['counts']['packets_with_boundary_ties']):
+        raise ValueError('inconsistent_citation_denominator')
     after = audit(directory, now=now)
     if after != verified or result['appearances'] != verified['counts']['matched_items']:
         raise ValueError('archive_changed')
     return dict(as_of=now.isoformat(), manifest_sha256=digest, counts=dict(result),
-                freshness=freshness, freshness_minutes=15,
-                limits='Freshness includes the lower boundary for each saved revision. '
+                freshness=freshness, freshness_minutes=15, citation_bounds=bounds,
+                limits='Citation bounds vary ties independently in each packet, with no model replay. '
+                       'Freshness includes the lower boundary for each saved revision. '
                        'Final observations are a retrospective control. Poll start does not prove receipt. '
                        'Tied latest observations count toward exposure but have no chosen revision.')
+
+
+def retention_bounds(newer_citations, tied_citations, tied, slots):
+    """Lower bound counts slots that cannot all be filled with uncited IDs."""
+    if not 0 <= tied_citations <= slots <= tied or newer_citations < 0:
+        raise ValueError('invalid_boundary_counts')
+    guaranteed = newer_citations + (tied_citations if slots == tied else 0)
+    return (guaranteed, newer_citations + max(0, slots - (tied - tied_citations)),
+            newer_citations + tied_citations)
+
+
+def _citation_bounds(archive, packets):
+    """Vary only the order of ID selection within the last observation group."""
+    groups = {name: Counter(packets=0, boundary_ties=0, citing_packets=0, saved=0,
+                            individually_guaranteed=0, individually_replaceable=0,
+                            minimum_retained=0, maximum_retained=0,
+                            packets_losing_some=0, packets_losing_all=0)
+              for name in ('all_packets', 'gap_packets')}
+    for packet in packets:
+        ctx = packet['context']
+        cited = set(packet['proposal']['news_ids'])
+        items = ctx['news']
+        # The verified packet already has the newest eligible IDs in rank order.
+        # Only a full packet can have excluded IDs tied for its final slot.
+        slots = tied = tied_citations = 0
+        if len(items) == 8:
+            at = timestamp(ctx['as_of'])
+            lo = (at - timedelta(hours=4), 0)
+            boundary = timestamp(items[-1]['first_observed_at'])
+            included = {item['id'] for item in items if timestamp(item['first_observed_at']) == boundary}
+            slots, tied_citations = len(included), len(cited & included)
+            # Count distinct eligible IDs, even if several revisions share a poll.
+            for versions in archive.values():
+                latest = max((seen for seen, _, _, publication in versions
+                              if lo <= publication <= (at, 0) and boundary <= seen <= at), default=None)
+                tied += latest == boundary
+        fixed, low, high = retention_bounds(len(cited) - tied_citations, tied_citations, tied, slots)
+        for group in ('all_packets', 'gap_packets'):
+            if group == 'gap_packets' and not ctx['news_health']['coverage_gap']:
+                continue
+            groups[group].update(packets=1, boundary_ties=int(tied > slots), citing_packets=int(bool(cited)),
+                                 saved=len(cited), individually_guaranteed=fixed,
+                                 individually_replaceable=high - fixed, minimum_retained=low,
+                                 maximum_retained=high, packets_losing_some=int(low < high),
+                                 packets_losing_all=int(low == 0 < high))
+    return groups
 
 
 def _freshness(archive, packets):
