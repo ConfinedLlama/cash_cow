@@ -44,6 +44,15 @@ def inspect_packet(context, revisions, publications, now, counts, errors, unique
     items = context['news']
     if at > now or not isinstance(items, list):
         raise ValueError('invalid_packet')
+    # The frozen advisor only saves packets after a fresh poll. A fresh
+    # status can still report an outage before that poll or a page limit.
+    health = context['news_health']
+    if (not isinstance(health, dict) or health.get('fresh') is not True
+            or type(health.get('coverage_gap')) is not bool
+            or type(health.get('truncated')) is not bool):
+        raise ValueError('invalid_packet_news_health')
+    counts['packets_flagging_coverage_gaps'] += health['coverage_gap']
+    counts['packets_flagging_truncation'] += health['truncated']
     # Restrict by publication time, then by observation, before deduplicating.
     lo = bisect_left(publications, (at - timedelta(hours=4), 0))
     hi = bisect_right(publications, (at, 0))
@@ -70,8 +79,6 @@ def inspect_packet(context, revisions, publications, now, counts, errors, unique
         counts['replaceable_slots'] += min(slots, tied - slots)
         counts['largest_boundary_group'] = max(counts['largest_boundary_group'], tied)
         counts['fully_replaceable_packets'] += int(newer == 0 and tied >= 2*n)
-    if context['news_health'].get('coverage_gap') is True:
-        counts['packets_flagging_coverage_gaps'] += 1
     ids = set()
     for index, item in enumerate(items):
         counts['packet_items'] += 1
@@ -116,7 +123,7 @@ def audit(directory, now=None):
     counts = Counter(packet_items=0, matched_items=0, packets_with_boundary_ties=0,
                      replaceable_slots=0, fully_replaceable_packets=0,
                      largest_boundary_group=0, ambiguous_revision_items=0,
-                     packets_flagging_coverage_gaps=0)
+                     packets_flagging_coverage_gaps=0, packets_flagging_truncation=0)
     errors, unique = Counter(), set()
     for context in packets:
         inspect_packet(context, revisions, publications, now, counts, errors, unique)
@@ -131,6 +138,7 @@ def audit(directory, now=None):
         'distinct_matched_articles': len(unique), 'counts': dict(counts), 'errors': dict(errors),
         'manifest_sha256': hashlib.sha256(json.dumps(manifest).encode()).hexdigest(),
         'limits': ('The archive timestamps reflect poll start. Equal observation times allow ties. '
+                   'Health flags describe the saved poll status. '
                    'This audit cannot verify network receipt times, completeness or headline accuracy.'),
     }
 

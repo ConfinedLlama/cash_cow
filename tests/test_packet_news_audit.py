@@ -29,7 +29,8 @@ def story(root, key, minutes=0, age=120, text='private headline'):
 def packet(root, rows):
     path = root/'ai_decisions'/'fixture.json'
     path.parent.mkdir(exist_ok=True)
-    context = dict(as_of=NOW.isoformat(), news=rows, news_health={'coverage_gap': True})
+    context = dict(as_of=NOW.isoformat(), news=rows,
+                   news_health={'fresh': True, 'coverage_gap': True, 'truncated': False})
     path.write_text(json.dumps(dict(context=context)))
 
 
@@ -185,3 +186,37 @@ def test_packet_time_must_be_exactly_representable(tmp_path):
     record['context']['as_of'] = '2024-05-06T14:00:00.000000001Z'
     path.write_text(json.dumps(record))
     assert cli(tmp_path, 2)['errors'] == {'invalid_or_changed_evidence': 1}
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('fresh', False), ('fresh', 1), ('fresh', 'omit'),
+    ('coverage_gap', 'true'), ('coverage_gap', 1), ('coverage_gap', None), ('coverage_gap', 'omit'),
+    ('truncated', 'false'), ('truncated', 1), ('truncated', 'omit'),
+])
+def test_packet_must_pass_original_freshness_gate_with_explicit_flags(tmp_path, field, bad):
+    packet(tmp_path, [story(tmp_path, 1)])
+    path = tmp_path/'ai_decisions'/'fixture.json'
+    record = json.loads(path.read_bytes())
+    health = record['context']['news_health']
+    if bad == 'omit':
+        del health[field]
+    else:
+        health[field] = bad
+    path.write_text(json.dumps(record))
+    before = path.read_bytes()
+    report = cli(tmp_path, 2)
+    assert report['status'] == 'review_required' and 'counts' not in report
+    assert path.read_bytes() == before
+
+
+def test_recent_poll_can_still_report_gaps_and_truncation_independently(tmp_path):
+    packet(tmp_path, [story(tmp_path, 1)])
+    path = tmp_path/'ai_decisions'/'fixture.json'
+    record = json.loads(path.read_bytes())
+    for index, (gap, truncated) in enumerate([(True, True), (False, True), (False, True), (False, False)]):
+        record['context']['news_health'].update(coverage_gap=gap, truncated=truncated)
+        path.with_name(f'other{index}.json').write_text(json.dumps(record))
+    report = cli(tmp_path, 0)
+    assert report['packets'] == report['counts']['matched_items'] == 5
+    assert report['counts']['packets_flagging_coverage_gaps'] == 2
+    assert report['counts']['packets_flagging_truncation'] == 3
