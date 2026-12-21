@@ -83,6 +83,12 @@ def test_real_cli_partitions_time_without_overlapping_gaps_or_imputed_decisions(
     # Missing state cannot erase separately verified decisions or imply attendance.
     assert row["attendance"] == "missing"
     assert row["seconds_by_region"] == dict(zip(REGIONS, (14340, 3300, 60)))
+    # Three polls of one packet can only contribute one interval.
+    life = report["proposal_lifetime"]
+    assert life["from_receipt"]["seconds_by_region"] == dict(zip(REGIONS, (0, 56, 60)))
+    assert life["from_first_poll"]["seconds_by_region"] == dict(zip(REGIONS, (0, 0, 60)))
+    assert life["from_receipt"]["seconds"] == 116
+    assert life["from_first_poll"]["seconds"] == 60
     assert row["proposal_poll_events_by_region"][REGIONS[2]] == 3
     assert row["first_consumption_events_by_region"][REGIONS[2]] == 1
     assert row["repeated_proposal_polls_by_region"][REGIONS[2]] == 2
@@ -259,6 +265,9 @@ def test_no_poll_leaves_first_use_unavailable_even_with_receipt(tmp_path, with_d
         path.write_text(path.read_text().splitlines()[-1])
     result = cli(tmp_path)
     assert result.returncode == 0, result.stderr
+    life = json.loads(result.stdout)["proposal_lifetime"]
+    assert life["from_receipt"]["seconds"] == (116 if with_decision else 0)
+    assert life["from_first_poll"]["seconds"] == 0
     timing = json.loads(result.stdout)["first_use_timing"]
     assert timing["completed"] == timing["completed_without_poll"] == int(with_decision)
     assert timing["used"] == 0
@@ -292,3 +301,21 @@ def test_first_use_nearest_rank_and_inclusive_expiry():
     polls[1]["at"] = start.isoformat()
     with pytest.raises(ValueError):
         first_use_timing(completions, polls, 20)
+
+
+def test_clipped_union_across_regions_handles_nesting_repeats_and_touching_intervals():
+    from cash_cow.paper.decision_coverage import lifetime_coverage
+
+    def at(seconds):
+        return timestamp("2026-11-05T15:59:00Z") + timedelta(seconds=seconds)
+
+    spans = [(at(0), at(10), REGIONS[2]), (at(10), at(20), REGIONS[1]), (at(20), at(30), REGIONS[0])]
+    intervals = [(at(-2), at(4)), (at(4), at(15)), (at(10), at(12)), (at(9), at(15)),
+                 (at(17), at(17)), (at(19.999999), at(42)), (at(30), at(31))]
+    result = lifetime_coverage(reversed(intervals + intervals), spans)
+    assert result["seconds_by_region"] == dict(zip(REGIONS, (10, 5.000001, 10)))
+    assert result["seconds"] == 25.000001
+    assert lifetime_coverage(intervals, [])["seconds"] == 0
+    assert lifetime_coverage([(at(-10), at(0)), (at(30), at(45))], spans)["seconds"] == 0
+    with pytest.raises(ValueError):
+        lifetime_coverage([(at(2), at(1))], spans)

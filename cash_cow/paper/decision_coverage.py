@@ -124,6 +124,31 @@ def first_use_timing(completions, first_events, ttl):
     }
 
 
+def lifetime_coverage(intervals, spans):
+    """Intersect the union of half-open proposal lifetimes with disjoint clock regions."""
+    merged = []
+    for start, end in sorted(intervals):
+        if start > end:
+            raise ValueError("negative_proposal_lifetime")
+        if start == end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    totals = {name: timedelta() for name in REGIONS}
+    for left, right, region in spans:
+        for start, end in merged:
+            if start >= right:
+                break
+            if end > left:
+                totals[region] += min(right, end) - max(left, start)
+    return {
+        "seconds": sum(totals.values(), timedelta()).total_seconds(),
+        "seconds_by_region": {name: value.total_seconds() for name, value in totals.items()},
+    }
+
+
 def audit(root, calendar_path, now=None):
     root, calendar_path = Path(root), Path(calendar_path)
     now = now or datetime.now(timezone.utc)
@@ -186,9 +211,11 @@ def audit(root, calendar_path, now=None):
     for _, event in events:
         if event["kind"] == "ai_proposal":
             first_events.setdefault(event["decision_id"], event)
+    clock_spans = []
     for day, opened, closed in schedule:
         selected = [(at, event) for at, event in events if opened <= at < closed]
         start, end, marker, spans = partition(opened, closed, selected, *gates)
+        clock_spans.extend(spans)
         durations = Counter({name: 0.0 for name in REGIONS})
         for a, b, label in spans:
             durations[label] += (b - a).total_seconds()
@@ -245,6 +272,16 @@ def audit(root, calendar_path, now=None):
     timing = first_use_timing(completion_times, first_events, cfg["ai"]["proposal_ttl_seconds"])
     if timing["used"] != decisions["unique_decisions_referenced"]:
         raise ValueError("first_poll_denominator_mismatch")
+    ttl = timedelta(seconds=cfg["ai"]["proposal_ttl_seconds"])
+    receipt_intervals = [(received, observed + ttl) for observed, received in completion_times.values()]
+    poll_intervals = [(timestamp(event["at"]), completion_times[key][0] + ttl)
+                      for key, event in first_events.items()]
+    lifetime = {
+        "from_receipt": lifetime_coverage(receipt_intervals, clock_spans),
+        "from_first_poll": lifetime_coverage(poll_intervals, clock_spans),
+        "limits": "Potential time until packet expiry inside clock windows. Supersession, state changes "
+                  "and risk gates can shorten actual use. No inference of monitoring or execution.",
+    }
     if sources(root, calendar_path) != before:
         raise ValueError("changed_evidence")
     return {
@@ -263,6 +300,7 @@ def audit(root, calendar_path, now=None):
         "first_consumptions_outside_regular_sessions": outside_first,
         "repeated_polls_outside_regular_sessions": outside_repeated,
         "first_use_timing": timing,
+        "proposal_lifetime": lifetime,
         "decision_manifest_sha256": decisions["manifest_sha256"],
         "state_sha256": before[directory / "state.json"],
         "events_sha256": before[directory / "events.jsonl"],
