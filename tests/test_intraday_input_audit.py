@@ -92,7 +92,8 @@ def write_cache(tmp_path, *, daily_timestamps=None):
             'start': '2016-01-01', 'end_exclusive': '2025-01-01',
             'rows': len(frame), 'adjustment': 'raw'}))
         paths.append(path)
-    reference.rename('Close').to_csv(tmp_path/'data/raw/SPY.csv')
+    # Match the downloader's named exchange session index.
+    reference.rename_axis('Date').rename('Close').to_csv(tmp_path/'data/raw/SPY.csv')
     (tmp_path/'data/manifest.json').write_text(json.dumps({
         'provider': 'Yahoo Finance via yfinance; unofficial personal research access',
         'start': '2006-01-01', 'end_exclusive': '2025-01-01',

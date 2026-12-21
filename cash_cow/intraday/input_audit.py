@@ -238,10 +238,16 @@ def audit_cache(root=ROOT):
     reference_manifest = read_manifest(root/'data/manifest.json')
     _check_manifest(reference_manifest)
     entry = reference_manifest['files']['SPY']
-    reference = read_csv(reference_path, entry, index_col=0, parse_dates=True)
+    # The downloader writes the exchange date as the first field. Inferring
+    # dates here could select a settlement column or truncate subnanoseconds.
+    reference = read_csv(reference_path, entry, index_col=0)
+    labels = reference.index
+    if (labels.name != 'Date' or not pd.api.types.is_string_dtype(labels)
+            or not labels.str.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', na=False).all()):
+        raise ValueError('Invalid reference session labels')
+    reference.index = pd.to_datetime(labels, format='%Y-%m-%d', errors='raise')
     dates = reference.index
-    if (not isinstance(dates, pd.DatetimeIndex) or dates.tz is not None or dates.hasnans
-            or dates.min() < pd.Timestamp(REFERENCE_START) or dates.max() >= pd.Timestamp(END)
+    if (dates.min() < pd.Timestamp(REFERENCE_START) or dates.max() >= pd.Timestamp(END)
             or str(dates[0].date()) != entry.get('first') or str(dates[-1].date()) != entry.get('last')):
         raise ValueError('Reference dates conflict with input provenance')
     result = diagnose(minute_index, daily.close, reference.Close, START, END)

@@ -118,3 +118,32 @@ def test_cli_retains_all_six_price_and_manifest_digests(cache, tmp_path, capsys)
         assert len(out[group]) == 3
         assert all(sha256(tmp_path/name) == expected for name, expected in out[group].items())
     assert out['sessions'] == 2
+
+
+@pytest.mark.parametrize('module', [input_audit, close_audit])
+@pytest.mark.parametrize('case', ['wrong_column', 'unnamed', 'slash', 'fraction', 'invalid_day'])
+def test_cli_rejects_ambiguous_reference_sessions(cache, module, case, capsys):
+    """Verified bytes alone cannot establish which day the vendor row represents."""
+    path = cache[2]
+    frame = pd.read_csv(path)
+    if case == 'wrong_column':
+        # The old positional loader used these plausible settlement dates
+        # instead of the conflicting actual Date labels in the next column.
+        frame.insert(0, 'Settlement', frame.Date.copy())
+        frame['Date'] = ['2022-11-22', '2022-11-23']
+    elif case == 'unnamed':
+        frame = frame.rename(columns={'Date': ''})
+    elif case == 'slash':
+        frame['Date'] = ['11/23/2022', '11/25/2022']
+    elif case == 'fraction':
+        frame['Date'] += ' 00:00:00.0000000001'
+    else:
+        frame.loc[0, 'Date'] = '2022-11-31'
+    frame.to_csv(path, index=False)
+    manifest = path.parents[1]/'manifest.json'
+    payload = json.loads(manifest.read_bytes())
+    payload['files']['SPY']['sha256'] = sha256(path)
+    manifest.write_text(json.dumps(payload))
+    before = (sha256(path), sha256(manifest))
+    assert_review(module, capsys)
+    assert before == (sha256(path), sha256(manifest))
