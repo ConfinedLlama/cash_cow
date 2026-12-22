@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from statistics import median
 
+from cash_cow.evidence_json import decode_object
+
 from . import attendance, decision_audit, health, scorecard
 from .client import timestamp
 
@@ -35,6 +37,13 @@ def sources(root, calendar):
             raise ValueError("symlink_evidence")
         hashes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
+
+
+def verified_bytes(path, manifest):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest[path]:
+        raise ValueError("changed_evidence")
+    return raw
 
 
 def partition(opened, closed, events, cutoff_minutes, flatten_minutes):
@@ -154,8 +163,8 @@ def audit(root, calendar_path, now=None):
     now = now or datetime.now(timezone.utc)
     directory = root / "data/telemetry/paper_ai_v1"
     before = sources(root, calendar_path)
-    calendar = json.loads(calendar_path.read_bytes())
-    cfg = json.loads((root / "configs/paper_ai_v1.json").read_bytes())
+    calendar = decode_object(verified_bytes(calendar_path, before))
+    cfg = decode_object(verified_bytes(root / "configs/paper_ai_v1.json", before))
     gates = [cfg["entry_cutoff_minutes_before_close"], cfg["flatten_minutes_before_close"]]
     if (
         cfg["version"] != "paper_ai_v1"
@@ -180,16 +189,17 @@ def audit(root, calendar_path, now=None):
         )
     ):
         raise ValueError("unverifiable_input_audits")
+    scorecard.verify_decision_manifest(directory, decisions, operating["source_sha256"])
     events = []
-    for line in (directory / "events.jsonl").read_bytes().splitlines():
-        event = json.loads(line)
+    for line in verified_bytes(directory / "events.jsonl", before).splitlines():
+        event = decode_object(line)
         events.append((timestamp(event["at"]), event))
     if any(a[0] > b[0] for a, b in zip(events, events[1:])):
         raise ValueError("nonmonotonic_events")
     completion_times = {}
     completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
-        record = json.loads(path.read_bytes())
+        record = decode_object(verified_bytes(path, before))
         if record["status"] == "completed":
             context = record["context"]
             received = timestamp(record["received_at"])

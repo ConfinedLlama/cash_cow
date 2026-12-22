@@ -196,7 +196,7 @@ def load_trial_coverage(calendar_path, state_path, performance, now=None):
             or state_path.name != 'state.json' or not performance['coverage']['state_sha256']):
         raise ValueError('Trial calendar requires matching paper_ai_v1 cost-stress state')
     raw = calendar_path.read_bytes()
-    calendar = json.loads(raw)
+    calendar = decode_object(raw)
     expected = calendar_sessions(calendar, '2026-11-04', 20, now)
     result = audit(state_path.parent, calendar, '2026-11-04', 20, now)
     if (result['state_sha256'] != performance['coverage']['state_sha256']
