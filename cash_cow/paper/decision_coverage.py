@@ -91,6 +91,49 @@ def region_at(at, start, end, spans):
     return next(label for a, b, label in spans if a <= at < b)
 
 
+def feature_slots(start, end, completions):
+    """Count nominal flat-position bar closes, independent of eligibility and poll frequency."""
+    step = timedelta(minutes=5)
+    slots = {}
+    at = start
+    while at < end:
+        slots[at] = False
+        at += step
+    nonflat = outside = received_here = polled_here = 0
+    for at, quantity, received, first in completions:
+        if quantity != 0:
+            nonflat += 1
+        elif at not in slots:
+            outside += 1
+        else:
+            if slots[at] or received < at or (first is not None and first < received):
+                raise ValueError("invalid_slot_evidence")
+            slots[at] = True
+            boundary = min(end, at + step)
+            received_here += received < boundary
+            polled_here += first is not None and first < boundary
+    longest = run = 0
+    filled = []
+    for index, present in enumerate(slots.values()):
+        if present:
+            filled.append(index)
+        run = 0 if present else run + 1
+        longest = max(longest, run)
+    return {
+        "scheduled": len(slots),
+        "completed_flat": len(filled),
+        "empty_session_slots": 0 if filled else len(slots),
+        "before_first": filled[0] if filled else 0,
+        "after_last": len(slots) - filled[-1] - 1 if filled else 0,
+        "between": filled[-1] - filled[0] + 1 - len(filled) if filled else 0,
+        "received_in_slot": received_here,
+        "first_poll_in_slot": polled_here,
+        "nonflat": nonflat,
+        "outside_window": outside,
+        "longest_empty_run": longest,
+    }
+
+
 def _seconds_summary(samples):
     ordered = sorted(samples)
     n = len(ordered)
@@ -196,6 +239,10 @@ def audit(root, calendar_path, now=None):
         events.append((timestamp(event["at"]), event))
     if any(a[0] > b[0] for a, b in zip(events, events[1:])):
         raise ValueError("nonmonotonic_events")
+    first_events = {}
+    for _, event in events:
+        if event["kind"] == "ai_proposal":
+            first_events.setdefault(event["decision_id"], event)
     completion_times = {}
     completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
@@ -204,7 +251,11 @@ def audit(root, calendar_path, now=None):
             context = record["context"]
             received = timestamp(record["received_at"])
             completion_times[path.stem] = (timestamp(context["as_of"]), received)
-            completed_by_day.setdefault(context["session_date"], []).append(received)
+            first = first_events.get(path.stem)
+            bar_close = timestamp(context["features"]["bar"]) + timedelta(minutes=1)
+            completed_by_day.setdefault(context["session_date"], []).append(
+                (bar_close, context["position_qty"], received, timestamp(first["at"]) if first else None)
+            )
     expected_days = {day for day, _, _ in schedule}
     if not set(decisions["by_session"]) <= expected_days:
         raise ValueError("decisions_outside_original_window")
@@ -217,10 +268,8 @@ def audit(root, calendar_path, now=None):
         Counter(),
         Counter(),
     )
-    first_events = {}
-    for _, event in events:
-        if event["kind"] == "ai_proposal":
-            first_events.setdefault(event["decision_id"], event)
+    slot_totals = Counter()
+    longest = 0
     clock_spans = []
     for day, opened, closed in schedule:
         selected = [(at, event) for at, event in events if opened <= at < closed]
@@ -242,11 +291,16 @@ def audit(root, calendar_path, now=None):
                 first[region] += 1
             else:
                 repeated[region] += 1
-        for received in completed_by_day.get(day, ()):
+        completions = completed_by_day.get(day, ())
+        slots = feature_slots(start, end, completions)
+        longest = max(longest, slots["longest_empty_run"])
+        slot_totals.update({k: v for k, v in slots.items() if k != "longest_empty_run"})
+        for _, _, received, _ in completions:
             available[region_at(received, start, end, spans)] += 1
         rows.append(
             {
                 "session_date": day,
+                "feature_slots": slots,
                 "attendance": attendance_by_day[day],
                 "shortened_session": (closed - opened).total_seconds() != 390 * 60,
                 "window_start": start.isoformat(),
@@ -309,6 +363,7 @@ def audit(root, calendar_path, now=None):
         "proposal_polls_outside_regular_sessions": outside_regular,
         "first_consumptions_outside_regular_sessions": outside_first,
         "repeated_polls_outside_regular_sessions": outside_repeated,
+        "feature_slots": {**slot_totals, "longest_empty_run": longest},
         "first_use_timing": timing,
         "proposal_lifetime": lifetime,
         "decision_manifest_sha256": decisions["manifest_sha256"],
