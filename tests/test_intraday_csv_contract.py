@@ -22,6 +22,8 @@ from test_intraday_input_audit import run_cli, write_cache
     ('minute', 'duplicate'),
     ('daily', 'duplicate'),
     ('reference', 'duplicate'),
+    ('minute', 'rollover'),
+    ('daily', 'rollover'),
     ('minute', 'naive'),
     ('daily', 'naive'),
     ('minute', 'subnanosecond'),
@@ -52,6 +54,13 @@ def test_cli_rejects_ambiguous_csv_before_publishing_diagnostics(tmp_path, sourc
         # A quoted duplicate would silently become timestamp.1, close.1 or Close.1.
         field = {'minute': 'timestamp', 'daily': 'close', 'reference': 'Close'}[source]
         lines = [lines[0] + f',"{field}"'] + [line + ',PRIVATE_MARKER' for line in lines[1:]]
+    elif case == 'rollover':
+        # A valid first row lets pandas infer a format. Later :60 values
+        # can then become a valid minute or the next day's midnight.
+        if source == 'minute':
+            lines[2] = '2022-11-23 09:30:60-05:00'
+        else:
+            lines[2] = lines[2].replace('2022-11-25 00:00:00', '2022-11-24 23:59:60')
     elif case == 'naive':
         lines = [line.replace('-05:00', '') for line in lines]
     else:
@@ -83,6 +92,9 @@ def test_bar_timestamps_preserve_explicit_offsets_and_nanoseconds(value):
 
 
 @pytest.mark.parametrize('value', [
+    '2022-11-23T24:00:00Z',
+    '2022-11-23T14:60Z',
+    '2022-11-23T14:30:60Z',
     '2022-11-23T14:30:00+00:60',
     '2022-11-23T14:30:00.0000000000Z',
     1669213800000000000,

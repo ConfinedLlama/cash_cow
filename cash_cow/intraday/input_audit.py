@@ -16,6 +16,7 @@ import pandas_market_calendars as mcal
 
 from cash_cow.data import ROOT, sha256
 from .data import NY
+from .evidence_clock import TIMESTAMP
 
 START = '2016-01-01'
 END = '2025-01-01'
@@ -45,14 +46,8 @@ def _check_manifest(manifest, timeframe=None):
 
 
 def _bar_timestamps(frame):
-    # pandas otherwise assumes UTC for naive values and truncates fractions
-    # past nanoseconds, potentially moving an off-grid bar onto a minute.
-    pattern = (
-        r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
-        r'(?::[0-9]{2}(?:\.[0-9]{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])'
-    )
     if (not pd.api.types.is_string_dtype(frame.timestamp)
-            or not frame.timestamp.str.fullmatch(pattern, na=False).all()):
+            or not frame.timestamp.str.fullmatch(TIMESTAMP.pattern, na=False).all()):
         raise ValueError('Invalid bar timestamp format')
     # The downloader uses UTC bounds. A New York date comparison would allow
     # the first hours of the reserved UTC interval into the cached evidence.

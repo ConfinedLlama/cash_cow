@@ -36,6 +36,8 @@ The fixed Alpaca inputs require the original SIP provider, raw adjustment, disti
 The original sidecars identify SPY through the file path and SIP through the provider label.
 If a sidecar supplies an additional symbol or feed, it must agree.
 Every bar timestamp must fit those UTC bounds, even if a post-cutoff bar would still fall on the previous New York calendar date.
+The validator checks hour, minute and second ranges in each original timestamp before parsing the column.
+For example, a later row stamped `23:59:60` can otherwise become the following day's midnight and falsely match a reference session.
 The original exchange-local boundary diagnostic continues to flag rows inside the UTC request but outside the local date range.
 The Yahoo reference has its own declared start of January 1, 2006 and the same exclusive end date.
 The checker verifies that its unfiltered SPY dates fit this interval and match the recorded first and last dates before aligning to the shorter bar history.
