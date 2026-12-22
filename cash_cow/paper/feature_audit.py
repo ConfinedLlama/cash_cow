@@ -1,0 +1,176 @@
+"""Compare saved v1 packet features with the first bar snapshot and the journal.
+
+Local diagnostics only. No retrieval, repair, proposal generation or orders.
+"""
+
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from cash_cow.evidence_json import decode_object
+from cash_cow.packet_research.clocks import timestamp
+
+from . import attendance, decision_audit, scorecard
+from .decision_coverage import sources, verified_bytes
+from .strategy import signal
+
+
+ROOT = Path(__file__).resolve().parents[2]
+NY = ZoneInfo("America/New_York")
+
+
+def inventory(root, calendar, directory):
+    paths = sources(root, calendar)
+    for name in ("bars", "ai_decisions"):
+        folder = directory / name
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError("invalid_archive")
+        # iterdir propagates directory access failures instead of hiding missing evidence.
+        members = {p for p in folder.iterdir() if p.suffix == ".json"}
+        if name == "ai_decisions":
+            if members != {p for p in paths if p.parent == folder}:
+                raise ValueError("changed_decisions")
+        else:
+            for path in members:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("invalid_snapshot")
+                paths[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return paths
+
+
+def reconstruct(path, raw, sessions, config):
+    item = decode_object(raw)
+    observed = timestamp(item["observed_at"]).astimezone(timezone.utc)
+    opened, closed = sessions[observed.astimezone(NY).date().isoformat()]
+    if (path.stem != observed.strftime("%Y%m%dT%H%M%SZ") or not opened <= observed < closed
+            or item["feed"] != config["feed"] or not isinstance(item["bars"], list)):
+        raise ValueError("invalid_snapshot_identity")
+    for row in item["bars"]:
+        timestamp(row["t"])  # Reject submicrosecond labels before the runtime parser can truncate.
+        if any(type(row[key]) not in (int, float) for key in ("o", "h", "l", "c", "v")):
+            raise ValueError("invalid_bar_fields")
+    features = signal(item["bars"], opened, observed, config["max_bar_age_seconds"])
+    if not features["ready"]:
+        raise ValueError("unexpected_warmup_snapshot")
+    return observed, features
+
+
+def same(left, right):
+    # A JSON number must never stand in for a true/false feature.
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def audit(root, calendar, now):
+    directory = root / "data/telemetry/paper_ai_v1"
+    before = inventory(root, calendar, directory)
+    cfg = decode_object(verified_bytes(root / "configs/paper_ai_v1.json", before))
+    if (cfg["version"] != "paper_ai_v1" or cfg["mode"] != "paper" or cfg["feed"] != "iex"
+            or type(cfg["max_bar_age_seconds"]) is not int or cfg["max_bar_age_seconds"] <= 0):
+        raise ValueError("invalid_trial")
+    schedule = attendance.calendar_sessions(
+        decode_object(verified_bytes(calendar, before)), str(scorecard.START), 20, now
+    )
+    if schedule[-1][0] != str(scorecard.END) or now < schedule[-1][2]:
+        raise ValueError("invalid_window")
+    sessions = {day: (opened, closed) for day, opened, closed in schedule}
+    decisions = decision_audit.audit(directory, cfg, now)
+    if decisions["errors"] or not set(decisions["by_session"]) <= sessions.keys():
+        raise ValueError("invalid_decisions")
+    scorecard.verify_decision_manifest(
+        directory, decisions, {p.name: digest for p, digest in before.items() if p.parent == directory}
+    )
+
+    snapshots = {}
+    for path in before:
+        if path.parent == directory / "bars":
+            at, features = reconstruct(path, verified_bytes(path, before), sessions, cfg)
+            key = timestamp(features["bar"])
+            if key in snapshots:
+                raise ValueError("ambiguous_snapshot")
+            snapshots[key] = (at, features)
+
+    journal = defaultdict(list)
+    previous = None
+    for line in verified_bytes(directory / "events.jsonl", before).splitlines():
+        event = decode_object(line)
+        at = timestamp(event["at"])
+        if at > now or (previous is not None and at < previous):
+            raise ValueError("invalid_journal_clock")
+        previous = at
+        if event["kind"] == "observation" and event["signal"].get("ready") is True:
+            qty = event["qty"]
+            if type(qty) not in (float, int) or qty < 0:
+                raise ValueError("invalid_quantity")
+            journal[timestamp(event["signal"]["bar"]), qty].append((at, event["signal"]))
+
+    issues = Counter()
+    linked = set()
+    packets = snapshot_matches = journal_matches = both = 0
+    for path in before:
+        if path.parent != directory / "ai_decisions":
+            continue
+        context = decode_object(verified_bytes(path, before))["context"]
+        packets += 1
+        at = timestamp(context["as_of"])
+        expected = context["features"]
+        key = timestamp(expected["bar"])
+        replay_ok = observation_ok = False
+        if key not in snapshots or snapshots[key][0] > at:
+            issues["no_prior_snapshot"] += 1
+        else:
+            linked.add(key)
+            replay_ok = same(snapshots[key][1], expected)
+            if not replay_ok:
+                issues["snapshot_feature_difference"] += 1
+        history = journal[key, context["position_qty"]]
+        latest = next((row for row in reversed(history) if row[0] <= at), None)
+        if latest is None:
+            issues["no_prior_observation"] += 1
+        else:
+            observation_ok = same(latest[1], expected)
+            if not observation_ok:
+                issues["journal_feature_difference"] += 1
+        snapshot_matches += replay_ok
+        journal_matches += observation_ok
+        both += replay_ok and observation_ok
+
+    if not packets or packets != decisions["unique_records"] or before != inventory(root, calendar, directory):
+        raise ValueError("missing_or_changed_evidence")
+    manifest = {p.name: digest for p, digest in before.items() if p.parent == directory / "bars"}
+    return {
+        "status": "review_required" if issues else "consistent_features",
+        "issues": dict(issues),
+        "as_of": now.isoformat(),
+        "packets": packets,
+        "matched_both": both,
+        "journal_matches": journal_matches,
+        "snapshot_matches": snapshot_matches,
+        "snapshots": len(snapshots),
+        "unlinked_snapshots": len(snapshots.keys() - linked),
+        "snapshot_manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest(),
+        "decision_manifest_sha256": decisions["manifest_sha256"],
+        "calendar_sha256": before[calendar],
+        "config_sha256": before[root / "configs/paper_ai_v1.json"],
+        "limits": "First saved bars and latest same-bar, same-quantity observation through the packet time. "
+                  "Sequential checks do not prove receipt time, continuous coverage or independent feed accuracy.",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--calendar", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        result = audit(ROOT, args.calendar, datetime.now(timezone.utc))
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError):
+        result = {"status": "review_required", "issues": {"invalid_or_changed_feature_evidence": 1}}
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 2 if result["issues"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
