@@ -14,6 +14,28 @@ from cash_cow.packet_research.clocks import provider_timestamp, timestamp
 from .news_evidence import decode, read, valid_id
 
 
+def _revision_paths(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError('missing_archive')
+    return sorted(path for path in directory.iterdir()
+                  if path.name.endswith('.json') and path.name != 'status.json')
+
+
+def _unchanged(directory, manifest):
+    # Check the complete bytes, including the observation time outside the
+    # metadata digest. A retimed revision can cross the cutoff in either direction.
+    try:
+        paths = _revision_paths(directory)
+        if [path.name for path in paths] != [name for name, _ in manifest]:
+            return False
+        for path, (_, expected) in zip(paths, manifest):
+            if hashlib.sha256(read(path)).hexdigest() != expected:
+                return False
+        return paths == _revision_paths(directory)
+    except (OSError, ValueError):
+        return False
+
+
 def audit_news(directory, as_of=None):
     as_of = as_of or datetime.now(timezone.utc)
     if as_of.tzinfo is None:
@@ -24,12 +46,12 @@ def audit_news(directory, as_of=None):
     observed_times, delays, manifest = [], [], []
     excluded, inspected = 0, 0
     directory = Path(directory)
-    if directory.is_symlink() or not directory.is_dir():
+    try:
+        paths = _revision_paths(directory)
+    except (OSError, ValueError):
         errors['missing_archive'] += 1
-    paths = [] if errors else sorted(directory.glob('*.json'))
+        paths = []
     for path in paths:
-        if path.name == 'status.json':
-            continue
         inspected += 1
         try:
             raw = read(path)
@@ -60,6 +82,8 @@ def audit_news(directory, as_of=None):
             errors['unreadable_or_invalid_record'] += 1
     if not observed_times:
         errors['no_valid_observations_at_cutoff'] += 1
+    if not errors and not _unchanged(directory, manifest):
+        errors['changed_or_unreadable_archive'] += 1
     return {
         'as_of': as_of.isoformat(),
         'status': 'review_required' if errors else 'integrity_checks_passed',
@@ -70,8 +94,10 @@ def audit_news(directory, as_of=None):
         'last_observed_utc': max(observed_times).astimezone(timezone.utc).isoformat() if observed_times else None,
         'observed_revisions_by_utc_day': dict(sorted(days.items())),
         'max_revision_observation_delay_seconds': max(delays, default=None),
-        'manifest_sha256': hashlib.sha256(json.dumps(manifest).encode()).hexdigest(),
-        'limits': 'Integrity of stored revisions only, not completeness, truth, relevance or current collector health. Metadata timestamps are supplied by the vendor. No headlines, URLs or article IDs are emitted. Files may be added during the audit.',
+        'manifest_sha256': None if errors else hashlib.sha256(json.dumps(manifest).encode()).hexdigest(),
+        'limits': ('Counts describe the first pass. A successful audit rechecks revision membership '
+                   'and bytes sequentially, without locking the collector. Vendor timestamps, completeness, '
+                   'accuracy, relevance and current collector health remain unverified.'),
     }
 
 
