@@ -93,8 +93,8 @@ def read_evidence(path, seen=None):
         return stream.read()
 
 
-def audit_snapshot(manifest_path, now=None):
-    """Verify private response hashes and request metadata without networking."""
+def audit_snapshot(manifest_path, now=None, *, seen_sources=None):
+    """Verify a private snapshot, optionally enforcing distinct files across a batch."""
     manifest_path = Path(manifest_path)
     now = pd.Timestamp.now(tz='UTC') if now is None else instant(now)
     identities = set()
@@ -135,10 +135,16 @@ def audit_snapshot(manifest_path, now=None):
         summary = summarize_response(body, probe['start'], probe['end_exclusive'])
         results.append({'start': probe['start'], 'end_exclusive': probe['end_exclusive'],
                         'response_sha256': probe['response_sha256'], **summary})
-    identities = set()
+    rechecked = set()
     for path, digest in {manifest_path: manifest_hash, **response_hashes}.items():
-        if hashlib.sha256(read_evidence(path, identities)).hexdigest() != digest:
+        if hashlib.sha256(read_evidence(path, rechecked)).hexdigest() != digest:
             raise ValueError('Probe evidence changed during audit')
+    if seen_sources is not None:
+        # Retain both reads locally. Different requests can have identical bytes.
+        sources = identities | rechecked
+        if not seen_sources.isdisjoint(sources):
+            raise ValueError('Duplicate probe source across manifests')
+        seen_sources.update(sources)
     return {'audit_version': '1.3', 'manifest_sha256': manifest_hash, 'probes': results,
             'limits': 'Returned records from one provider only. Empty responses do not prove a halt '
                       'or absence of trading. Partial responses are lower bounds. No OHLC reconstruction, '

@@ -53,7 +53,7 @@ def setup_cli(monkeypatch):
                     source_sha256={}, manifest_sha256={}, issues=["missing_regular_minutes"])
     snapshot = dict(manifest_sha256="a" * 64, probes=[query()])
     monkeypatch.setattr(gp, "audit_cache", lambda root: baseline)
-    monkeypatch.setattr(gp, "audit_snapshot", lambda path: snapshot)
+    monkeypatch.setattr(gp, "audit_snapshot", lambda path, *, seen_sources: snapshot)
     monkeypatch.setattr(sys, "argv", ["coverage", "PRIVATE_PATH"])
     return baseline, snapshot
 
@@ -75,7 +75,7 @@ def test_cli_omits_counts_when_evidence_is_unreliable(monkeypatch, capsys, chang
         updated = deepcopy(snapshot)
         updated["probes"][0]["returned_records"] = 1
         replies = iter([snapshot, updated])
-        monkeypatch.setattr(gp, "audit_snapshot", lambda path: next(replies))
+        monkeypatch.setattr(gp, "audit_snapshot", lambda path, *, seen_sources: next(replies))
     elif change == "count":
         baseline["missing_regular_minutes"] += 1
     elif change == "repeat":
@@ -87,3 +87,52 @@ def test_cli_omits_counts_when_evidence_is_unreliable(monkeypatch, capsys, chang
     out = capsys.readouterr()
     assert not out.err and "PRIVATE" not in out.out
     assert json.loads(out.out) == {"status": "review_required", "issues": ["invalid_gap_or_probe_evidence"]}
+
+
+@pytest.mark.parametrize("source", ["shared", "hardlink", "changed_after_join", "distinct"])
+def test_cli_requires_separate_empty_responses_across_manifests(tmp_path, monkeypatch, capsys, source):
+    """One empty file cannot support two half-minute requests in separate manifests."""
+    baseline = dict(missing_intervals=[GAP], missing_regular_minutes=1,
+                    source_sha256={}, manifest_sha256={}, issues=["missing_regular_minutes"])
+    monkeypatch.setattr(gp, "audit_cache", lambda root: baseline)
+    first = tmp_path / "PRIVATE.json"
+    first.write_text(json.dumps({"trades": None, "next_page_token": None}))
+    second = first
+    if source != "shared":
+        second = tmp_path / "other" / first.name
+        second.parent.mkdir()
+        if source == "hardlink":
+            second.hardlink_to(first)
+        else:
+            second.write_bytes(first.read_bytes())
+    if source == "changed_after_join":
+        original = gp.coverage
+
+        def join(gaps, probes):
+            result = original(gaps, probes)
+            second.unlink()
+            second.hardlink_to(first)
+            return result
+
+        monkeypatch.setattr(gp, "coverage", join)
+
+    middle = "2021-05-05T15:27:30Z"
+    args = ["coverage"]
+    for index, (path, left, right) in enumerate([(first, START, middle), (second, middle, END)]):
+        probe = dict(start=left, end_exclusive=right, observed_at="2021-05-06T00:00:00Z",
+                     http_status=200, response_file=path.name, response_sha256=gp.sha256(path))
+        manifest = path.parent / f"PRIVATE-{index}.json"
+        manifest.write_text(json.dumps(dict(endpoint="https://data.alpaca.markets/v2/stocks/trades",
+                                            symbol="SPY", feed="sip", probes=[probe])))
+        args.append(str(manifest))
+    monkeypatch.setattr(sys, "argv", args)
+    assert gp.main() == 2
+    out = capsys.readouterr()
+    assert not out.err and "PRIVATE" not in out.out and str(tmp_path) not in out.out
+    result = json.loads(out.out)
+    if source == "distinct":
+        assert result["categories"]["full_empty_coverage"] == 1
+        assert result["queries"] == 2
+        assert result["unchanged_input_issues"] == baseline["issues"]
+    else:
+        assert result == {"status": "review_required", "issues": ["invalid_gap_or_probe_evidence"]}

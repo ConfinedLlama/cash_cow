@@ -78,6 +78,9 @@ Run `.venv/bin/python -B -m cash_cow.intraday.gap_probe_coverage MANIFEST [MANIF
 The command joins the verified SPY gap intervals to each audited trade request after converting timestamps to UTC.
 It checks the input hashes and reruns the trade audits after the comparison.
 Repeated manifest digests invalidate the input, and distinct overlapping requests count only once per missing minute in the coverage total.
+Both passes require distinct physical files across the entire set of manifests and responses.
+Reusing an empty response under another manifest, even through a hard link, could otherwise make two half-minute requests appear to cover a full minute.
+Separate files may have identical bytes, which cannot establish whether the requests were independently collected.
 Checks are sequential and cannot detect every temporary change.
 
 Each missing minute receives exactly one classification.

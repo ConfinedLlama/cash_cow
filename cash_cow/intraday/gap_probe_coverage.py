@@ -71,7 +71,8 @@ def coverage(gaps, probes):
 def audit(manifests, root=ROOT):
     """Read validated cache and trade evidence, then recheck both after the join."""
     baseline = audit_cache(root)
-    snapshots = [(path, audit_snapshot(path)) for path in manifests]
+    sources = set()
+    snapshots = [(path, audit_snapshot(path, seen_sources=sources)) for path in manifests]
     hashes = sorted(item["manifest_sha256"] for _, item in snapshots)
     if not hashes or len(hashes) != len(set(hashes)):
         raise ValueError("Expected distinct manifests")
@@ -80,7 +81,8 @@ def audit(manifests, root=ROOT):
     if result["minutes"] != baseline["missing_regular_minutes"]:
         raise ValueError("Missing-minute denominator changed")
     bindings = {**baseline["source_sha256"], **baseline["manifest_sha256"]}
-    if (any(audit_snapshot(path) != item for path, item in snapshots)
+    rechecked = set()
+    if (any(audit_snapshot(path, seen_sources=rechecked) != item for path, item in snapshots)
             or any(sha256(root / path) != expected for path, expected in bindings.items())):
         raise ValueError("Changed gap or probe evidence")
     return {
