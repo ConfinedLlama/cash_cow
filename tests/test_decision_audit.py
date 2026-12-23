@@ -23,7 +23,7 @@ def fixture(folder, status='completed'):
                'news': [{'id': 'private-news', 'headline': 'private-headline',
                          'published_at': observed.isoformat(), 'updated_at': observed.isoformat(),
                          'first_observed_at': observed.isoformat()}],
-               'quote': {'t': observed.isoformat()}}
+               'quote': {'bp': 600, 'ap': 600.1, 't': observed.isoformat()}}
     slot = hashlib.sha256(f"paper_ai_v1:{context['features']['bar']}:0.0".encode()).hexdigest()[:24]
     record = {'status': status, 'context': context, 'received_at': (observed+timedelta(seconds=4)).isoformat(),
               'proposal': {'action': 'HOLD', 'confidence': .8, 'rationale': 'private-rationale', 'news_ids': []}}
@@ -466,3 +466,33 @@ def test_cli_missing_model_in_enabled_config_cannot_disable_identity_checks(tmp_
     report = json.loads(result.stdout)
     assert report['errors'] == {'decision_model_mismatch': 1, 'decision_prompt_mismatch': 1}
     assert report['unique_records'] == 1
+
+
+@pytest.mark.parametrize('status,bid,ask,valid', [
+    ('completed', 601, 600, False),
+    ('completed', 0, 600, False),
+    ('failed', None, 600, False),
+    ('pending', 600, None, False),
+    ('completed', True, 600, False),
+    ('completed', 600, 'private-value', False),
+    ('completed', 600, float('inf'), False),
+    ('completed', 600, 600, True),
+    ('pending', 600.25, 600.26, True),
+])
+def test_cli_checks_saved_quotes_on_all_attempts(tmp_path, status, bid, ask, valid):
+    path, record = provenance_fixture(tmp_path, status)
+    quote = record['context']['quote']
+    for key, value in [('bp', bid), ('ap', ask)]:
+        if value is None:
+            quote.pop(key, None)
+        else:
+            quote[key] = value
+    write(path, record)
+    before = path.read_bytes()
+    result = run_cli(tmp_path)
+    assert result.returncode == (0 if valid else 2) and not result.stderr
+    assert 'private-' not in result.stdout and path.stem not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == ({} if valid else {'invalid_packet_quote_prices': 1})
+    assert report['decision_statuses'] == {status: 1}
+    assert path.read_bytes() == before

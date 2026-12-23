@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,16 @@ def check_provenance(record, config, errors):
     ai, context = config['ai'], record['context']
     # A full advisor configuration requires all fields. Reduced offline
     # configurations can still check the identity fields they supply.
+    # The writer saves the market context before dispatch. A failed request
+    # still carries a quote, and a fresh timestamp cannot validate its prices.
+    quote = context.get('quote')
+    if not isinstance(quote, dict):
+        errors['invalid_packet_quote_prices'] += 1
+    else:
+        bid, ask = quote.get('bp'), quote.get('ap')
+        if (not all(type(p) in (int, float) and 0 < p <= sys.float_info.max for p in (bid, ask))
+                or bid > ask):
+            errors['invalid_packet_quote_prices'] += 1
     advisor_configured = 'enabled' in ai
     if advisor_configured or 'model' in ai or 'model' in record:
         model = ai.get('model')
