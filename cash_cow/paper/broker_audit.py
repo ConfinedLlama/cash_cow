@@ -9,6 +9,7 @@ import json
 import math
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from uuid import UUID
 
@@ -177,26 +178,34 @@ def assess(state, config, account, positions, open_orders):
         if len(open_orders) >= 500:
             issues.append('open_inventory_may_be_truncated')
         pending = 0
+        # Net the original decimal fills exactly. A tolerance for the runner's
+        # floating-point totals must never hide an unrecorded fractional share.
+        net_fills = Fraction()
         for order, order_issues in checked_orders(state['orders']):
             issues.extend(order_issues)
             broker = order.get('broker')
+            if broker is not None:
+                filled = Fraction(_execution_number(broker['filled_qty']))
+                net_fills += filled if broker['side'] == 'buy' else -filled
             if broker is None or broker['status'] not in TERMINAL:
                 pending += 1
         result['pending_intents'] = pending
         if pending:
             issues.append('unresolved_order_intents')
         cash, qty, cost = totals(state, config['capital'])
-        actual = 0.0
+        actual = Fraction()
         if len(positions) > 1:
             issues.append('unexpected_position_inventory')
         for position in positions:
             if position['symbol'] != 'SPY':
                 issues.append('unowned_position')
-            amount = finite(position['qty'])
+            amount = Fraction(_execution_number(position['qty']))
+            if not amount:
+                raise ValueError('zero_size_position')
             if amount < 0 or position.get('side') != 'long':
                 issues.append('unexpected_short_position')
             actual += amount
-        if abs(actual-qty) > 1e-6:
+        if actual != net_fills or abs(float(actual) - qty) > 1e-6:
             issues.append('position_ledger_mismatch')
         for order in open_orders:
             cid = order['client_order_id']

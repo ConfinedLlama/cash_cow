@@ -244,6 +244,41 @@ def run_cli(capsys):
     return code, json.loads(output.out)
 
 
+@pytest.mark.parametrize("filled, reported, issue", [
+    ("0", "0", "invalid_reconciliation_input"),
+    ("0", "0.0000001", "position_ledger_mismatch"),
+    ("0.000001", None, "position_ledger_mismatch"),
+    ("1", "1.0000000000000001", "position_ledger_mismatch"),
+    ("0.0000001", "1e-7", None),
+])
+def test_cli_reconciles_exact_fractional_inventory(tmp_path, monkeypatch, capsys, filled, reported, issue):
+    state, cfg, account, positions, entry = filled_entry()
+    entry["broker"].update(status="canceled", filled_qty=filled, filled_avg_price="600" if float(filled) else None)
+    account["cash"] = str(100000 - 600 * float(filled))
+    positions[0]["qty"] = reported
+    inventory = positions if reported is not None else []
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, inventory)
+    before = journal.read_bytes()
+    code, report = run_cli(capsys)
+    assert journal.read_bytes() == before
+    assert code == (2 if issue else 0)
+    assert report["issues"] == ([issue] if issue else [])
+
+
+def test_cli_decimal_partial_fills_can_net_to_zero(tmp_path, monkeypatch, capsys):
+    state, cfg, account, _, entry = filled_entry()
+    entry["broker"].update(status="canceled", filled_qty="0.3")
+    for cid, quantity in (("PRIVATE_EXIT_A", "0.1"), ("PRIVATE_EXIT_B", "0.2")):
+        sale = dict(client_order_id=cid, symbol="SPY", side="sell", type="market",
+                    time_in_force="day", qty=quantity, extended_hours=False)
+        reply = dict(sale, status="filled", filled_qty=quantity, filled_avg_price="600")
+        state["orders"][cid] = dict(payload=sale, broker=reply)
+    account["cash"] = "100000"
+    configure_cli(tmp_path, monkeypatch, state, cfg, account, [])
+    code, report = run_cli(capsys)
+    assert code == 0 and report["issues"] == []
+
+
 @pytest.mark.parametrize("status, quantity, valid", [
     ("rejected", "1", False),
     ("rejected", "2", False),
