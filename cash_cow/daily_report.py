@@ -207,6 +207,7 @@ def load_trial_coverage(calendar_path, state_path, performance, now=None):
     if not exported <= elapsed:
         raise ValueError('Accounting export includes an unclosed or out-of-trial session')
     return {'as_of': result['as_of'], 'calendar_sha256': hashlib.sha256(raw).hexdigest(),
+            'journal_sha256': result['health_source_sha256']['events.jsonl'],
             'elapsed_sessions': result['elapsed_sessions'], 'planned_sessions': result['planned_sessions'],
             'sessions': [{'date': row['date'], 'status': row['status'],
                           'accounting_export': 'present' if row['date'] in exported else 'unavailable'}
@@ -350,6 +351,27 @@ def render_report(root: Path, day: date, performance: dict | None = None, trial:
     return "\n".join(lines)
 
 
+def verify_render_inputs(args, performance, trial, now):
+    """Catch evidence drift through rendering, without claiming an atomic snapshot."""
+    if args.closed_trial_calendar:
+        # The full audit also checks the pinned references and packet inventory.
+        if closed_trial_inputs(ROOT, args.closed_trial_calendar, now) != (performance, trial):
+            raise ValueError("Changed closeout")
+        return
+    if args.observations:
+        sources = [(args.observations, performance["sha256"])]
+        if args.coverage_state:
+            sources.append((args.coverage_state, performance["coverage"]["state_sha256"]))
+        if args.trial_calendar:
+            sources.extend([
+                (args.trial_calendar, trial["calendar_sha256"]),
+                (args.coverage_state.parent / "events.jsonl", trial["journal_sha256"]),
+            ])
+        for path, expected in sources:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                raise ValueError("Changed report inputs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(SGT).date())
@@ -365,8 +387,8 @@ def main():
         parser.error('--coverage-state requires --observations')
     if args.trial_calendar and (not args.coverage_state or args.date != datetime.now(SGT).date()):
         parser.error('--trial-calendar requires --coverage-state and the current Singapore report date')
+    now = datetime.now(SGT)
     if args.closed_trial_calendar:
-        now = datetime.now(SGT)
         if args.observations or args.coverage_state or args.trial_calendar or args.date != now.date():
             parser.error('--closed-trial-calendar uses only the original trial inputs and current Singapore date')
         try:
@@ -382,6 +404,12 @@ def main():
         except _EVIDENCE_ERRORS:
             parser.error('Invalid or unreadable performance evidence. No report was written.')
     report = render_report(ROOT, args.date, performance, trial)
+    try:
+        verify_render_inputs(args, performance, trial, now)
+    except _EVIDENCE_ERRORS:
+        if args.closed_trial_calendar:
+            parser.error('Closed trial verification failed. No report was written.')
+        parser.error('Report evidence changed or became unreadable. No report was written.')
     target = ROOT / "reports/daily" / f"{args.date.isoformat()}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("x") as stream:

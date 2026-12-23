@@ -41,11 +41,19 @@ report.git = lambda root, *args: "" if args[0] == "log" else "a"*40
 closeout_audit.CLOSEOUT_SHA256 = pin
 original = closeout_audit.audit
 def check(*args, **kwargs):
-    if race:
+    if race and race != "during-render":
         path = root/race
         path.write_bytes(path.read_bytes()+b' ')
     return original(*args, **kwargs)
 closeout_audit.audit = check
+render = report.render_report
+def change_reference(*args):
+    body = render(*args)
+    if race == "during-render":
+        path = root / closeout_audit.REFERENCE
+        path.write_bytes(path.read_bytes()+b" ")
+    return body
+report.render_report = change_reference
 sys.argv = ["daily_report", "--closed-trial-calendar", str(root/"calendar.json"), *sys.argv[4:]]
 report.main()
 """
@@ -81,6 +89,7 @@ def test_complete_report_join_retains_losses_nulls_and_reference_gaps(tmp_path):
 @pytest.mark.parametrize(
     "change",
     [
+        "during-render",
         closeout_audit.REFERENCE,
         closeout_audit.CLOSEOUT,
         "calendar.json",
