@@ -39,7 +39,7 @@ def setup(root):
     return snap, decision, events
 
 
-def run(root, monkeypatch, capsys, code):
+def run(root, monkeypatch, capsys, code, *, compare=False):
     from cash_cow.paper import feature_audit
 
     class Clock(datetime):
@@ -50,7 +50,8 @@ def run(root, monkeypatch, capsys, code):
     monkeypatch.setattr(feature_audit, "datetime", Clock)
     monkeypatch.setattr(feature_audit, "ROOT", root)
     monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("unexpected network activity"))
-    monkeypatch.setattr(sys, "argv", ["feature_audit", "--calendar", str(root / "calendar.json")])
+    args = ["feature_audit", "--calendar", str(root / "calendar.json")]
+    monkeypatch.setattr(sys, "argv", args + (["--compare-entries"] if compare else []))
     assert feature_audit.main() == code
     output = capsys.readouterr()
     assert not output.err
@@ -150,3 +151,92 @@ def test_refuses_snapshot_swap_during_replay(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(Path, "read_bytes", replace)
     assert run(tmp_path, monkeypatch, capsys, 2)["issues"]
+
+
+def setup_comparison(root):
+    snap, packet, events = setup(root)
+    path = root / "configs/paper_ai_v1.json"
+    cfg = json.loads(path.read_bytes())
+    cfg["max_spread_bps"] = 10.0
+    cfg["ai"]["minimum_entry_confidence"] = 0.6
+    save(path, cfg)
+    return snap, packet, events
+
+
+@pytest.mark.parametrize("breakout,buy,cell", [
+    (True, True, "both"), (True, False, "breakout_only"),
+    (False, True, "buy_only"), (False, False, "neither"),
+])
+def test_cli_compares_once_per_flat_packet(tmp_path, monkeypatch, capsys, breakout, buy, cell):
+    snap, packet, events = setup_comparison(tmp_path)
+    record = json.loads(packet.read_bytes())
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    if breakout:
+        data = json.loads(snap.read_bytes())
+        data["bars"][-1].update(c=8, h=8)
+        save(snap, data)
+        at = datetime.fromisoformat(data["observed_at"])
+        features = signal(data["bars"], at - timedelta(minutes=85, seconds=1), at)
+        record["context"]["features"] = rows[0]["signal"] = features
+    record["context"]["quote"].update(bp=1999, ap=2001)  # Exactly ten basis points.
+    record["proposal"].update(action="BUY", confidence=0.6 if buy else 0.5999)
+    for row in rows:
+        if row["kind"] == "ai_proposal":
+            row["action"] = "BUY"
+    events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    save(packet, record)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    result = run(tmp_path, monkeypatch, capsys, 0, compare=True)["entry_comparison"]
+    counts = result["totals"]
+    assert counts == result["by_session"]["2026-11-05"]
+    assert counts[cell] == counts["completed_flat"] == counts["within_spread"] == 1
+    assert sum(counts[key] for key in ("both", "neither", "buy_only", "breakout_only")) == 1
+    assert counts["breakouts_within_spread"] == result["dates_with_breakouts"] == int(breakout)
+    assert result["additional_same_day_breakouts"] == 0
+    assert before == {p: p.read_bytes() for p in before}
+
+
+@pytest.mark.parametrize("change", ["threshold", "crossed", "features", "race"])
+def test_cli_suppresses_comparison_without_stable_matches(tmp_path, monkeypatch, capsys, change):
+    from cash_cow.paper import feature_audit
+
+    snap, packet, _ = setup_comparison(tmp_path)
+    if change == "threshold":
+        path = tmp_path / "configs/paper_ai_v1.json"
+        save(path, {**json.loads(path.read_bytes()), "max_spread_bps": 20})
+    elif change == "race":
+        original = feature_audit.compare_entries
+
+        def swap(*args):
+            result = original(*args)
+            snap.write_bytes(snap.read_bytes() + b" ")
+            return result
+
+        monkeypatch.setattr(feature_audit, "compare_entries", swap)
+    else:
+        record = json.loads(packet.read_bytes())
+        if change == "crossed":
+            record["context"]["quote"]["bp"] = 601
+        else:
+            record["context"]["features"]["enter"] = True
+        save(packet, record)
+    result = run(tmp_path, monkeypatch, capsys, 2, compare=True)
+    assert result["issues"] and "entry_comparison" not in result
+
+
+def test_comparison_counts_repeated_flags_and_excludes_nonflat_or_unfinished_records():
+    from cash_cow.paper.feature_audit import compare_entries
+
+    def packet(day, qty=0, status="completed"):
+        return {"context": {"session_date": day, "position_qty": qty, "features": {"enter": True},
+                            "quote": {"bp": 100, "ap": 101}},
+                "proposal": {"action": "HOLD", "confidence": 1}, "status": status}
+
+    cfg = {"max_spread_bps": 10, "ai": {"minimum_entry_confidence": 0.6}}
+    rows = [packet("A"), packet("A"), packet("B"), packet("C", qty=1), packet("D", status="failed")]
+    result = compare_entries(rows, cfg)
+    counts = result["totals"]
+    assert result["dates_with_breakouts"] == 2 and result["additional_same_day_breakouts"] == 1
+    assert counts["completed_flat"] == counts["breakout_only"] == 3
+    assert counts["breakouts_within_spread"] == counts["within_spread"] == 0
+    assert counts["unfinished"] == counts["already_in_position"] == 1

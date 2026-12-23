@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -64,7 +65,56 @@ def same(left, right):
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
-def audit(root, calendar, now):
+def compare_entries(records, config):
+    """Compare recorded inputs, once per saved decision, before any execution checks."""
+    confidence = config["ai"]["minimum_entry_confidence"]
+    ceiling = config["max_spread_bps"]
+    if confidence != 0.6 or ceiling != 10:
+        raise ValueError("unexpected_v1_thresholds")
+
+    by_day = defaultdict(Counter)
+    for record in records:
+        context = record["context"]
+        day = by_day[context["session_date"]]
+        if record["status"] != "completed":
+            day["unfinished"] += 1
+            continue
+        if context["position_qty"] != 0:
+            day["already_in_position"] += 1
+            continue
+        day["completed_flat"] += 1
+        proposal = record["proposal"]
+        breakout = context["features"]["enter"]
+        buy = proposal["action"] == "BUY" and proposal["confidence"] >= confidence
+        if breakout:
+            day["both" if buy else "breakout_only"] += 1
+        else:
+            day["buy_only" if buy else "neither"] += 1
+        quote = context["quote"]
+        bid, ask = float(quote["bp"]), float(quote["ap"])
+        if not math.isfinite(bid + ask):
+            raise ValueError("invalid_midpoint")
+        if (ask - bid) / ((ask + bid) / 2) * 10000 <= ceiling:
+            day["within_spread"] += 1
+            day["breakouts_within_spread"] += int(breakout)
+
+    keys = ("unfinished", "already_in_position", "completed_flat", "both", "breakout_only",
+            "buy_only", "neither", "within_spread", "breakouts_within_spread")
+    totals = {key: sum(row[key] for row in by_day.values()) for key in keys}
+    dates = sum(row["both"] + row["breakout_only"] > 0 for row in by_day.values())
+    return {
+        "totals": totals,
+        "by_session": {day: {k: row[k] for k in keys} for day, row in sorted(by_day.items())},
+        "dates_with_breakouts": dates,
+        "additional_same_day_breakouts": totals["both"] + totals["breakout_only"] - dates,
+        "minimum_entry_confidence": confidence,
+        "max_spread_bps": ceiling,
+        "limits": "Completed flat packets only for the comparison. BUY replaces the breakout flag in v1. "
+                  "Packet spreads can differ at consumption. No execution, counterfactual trades or returns.",
+    }
+
+
+def audit(root, calendar, now, *, compare=False):
     directory = root / "data/telemetry/paper_ai_v1"
     before = inventory(root, calendar, directory)
     cfg = decode_object(verified_bytes(root / "configs/paper_ai_v1.json", before))
@@ -109,11 +159,15 @@ def audit(root, calendar, now):
 
     issues = Counter()
     linked = set()
+    records = []
     packets = snapshot_matches = journal_matches = both = 0
     for path in before:
         if path.parent != directory / "ai_decisions":
             continue
-        context = decode_object(verified_bytes(path, before))["context"]
+        record = decode_object(verified_bytes(path, before))
+        if compare:
+            records.append(record)
+        context = record["context"]
         packets += 1
         at = timestamp(context["as_of"])
         expected = context["features"]
@@ -138,12 +192,14 @@ def audit(root, calendar, now):
         journal_matches += observation_ok
         both += replay_ok and observation_ok
 
+    comparison = compare_entries(records, cfg) if compare and not issues else None
     if not packets or packets != decisions["unique_records"] or before != inventory(root, calendar, directory):
         raise ValueError("missing_or_changed_evidence")
     manifest = {p.name: digest for p, digest in before.items() if p.parent == directory / "bars"}
     return {
         "status": "review_required" if issues else "consistent_features",
         "issues": dict(issues),
+        **({"entry_comparison": comparison} if comparison else {}),
         "as_of": now.isoformat(),
         "packets": packets,
         "matched_both": both,
@@ -163,9 +219,11 @@ def audit(root, calendar, now):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calendar", type=Path, required=True)
+    parser.add_argument("--compare-entries", action="store_true",
+                        help="Compare the v1 opening range signal and AI proposals on verified flat packets")
     args = parser.parse_args()
     try:
-        result = audit(ROOT, args.calendar, datetime.now(timezone.utc))
+        result = audit(ROOT, args.calendar, datetime.now(timezone.utc), compare=args.compare_entries)
     except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError):
         result = {"status": "review_required", "issues": {"invalid_or_changed_feature_evidence": 1}}
     print(json.dumps(result, indent=2, allow_nan=False))
