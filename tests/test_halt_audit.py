@@ -53,8 +53,11 @@ def test_cli_keeps_original_failure_even_when_all_gaps_overlap(tmp_path, monkeyp
     import json
     from cash_cow.intraday import halt_audit
     from cash_cow.data import sha256
+    source = tmp_path/'synthetic.csv'
+    source.write_text('synthetic')
     diagnostic = {'status': 'review_required', 'issues': ['missing_regular_minutes'],
-                  'missing_intervals': [gap()], 'source_sha256': {'synthetic.csv': 'test'}}
+                  'missing_intervals': [gap()], 'source_sha256': {source.name: sha256(source)},
+                  'manifest_sha256': {}}
     monkeypatch.setattr(halt_audit, 'audit_cache', lambda root: deepcopy(diagnostic))
     path = tmp_path/'configs/historical_mwcb_2020.json'
     path.parent.mkdir()
@@ -108,7 +111,7 @@ socket.socket = no_network
 # reference loading, validation, classification and CLI serialization are real.
 audit.audit_cache = lambda root: {
     'status': 'review_required', 'issues': ['missing_regular_minutes'],
-    'source_sha256': {}, 'missing_intervals': [{
+    'source_sha256': {}, 'manifest_sha256': {}, 'missing_intervals': [{
         'start': '2020-03-09T13:34:00Z', 'end_exclusive': '2020-03-09T13:35:00Z', 'minutes': 1}]}
 original = audit.audit_halts
 audit.audit_halts = lambda: original(root)
@@ -132,7 +135,7 @@ def test_changed_halt_notice_cannot_supply_a_different_digest(tmp_path, monkeypa
     path.parent.mkdir()
     path.write_text(json.dumps({'source': 'https://example.test', 'published': '2021-03-31', 'halts': [gap()]}))
     diagnostic = {'status': 'review_required', 'issues': ['missing_regular_minutes'],
-                  'missing_intervals': [gap()], 'source_sha256': {}}
+                  'missing_intervals': [gap()], 'source_sha256': {}, 'manifest_sha256': {}}
     monkeypatch.setattr(halt_audit, 'audit_cache', lambda root: diagnostic)
     original_audit = halt_audit.audit_halts
     monkeypatch.setattr(halt_audit, 'audit_halts', lambda: original_audit(tmp_path))
@@ -144,3 +147,56 @@ def test_changed_halt_notice_cannot_supply_a_different_digest(tmp_path, monkeypa
     monkeypatch.setattr(halt_audit, 'classify_gaps', race)
     assert halt_audit.main() == 2
     assert json.loads(capsys.readouterr().out)['issues'] == ['invalid_or_unreadable_halt_evidence']
+
+
+@pytest.mark.parametrize('change', ['stable', 'minute', 'manifest', 'missing_reference'])
+@pytest.mark.parametrize('with_gap', [False, True])
+def test_cli_rechecks_cache_after_halt_classification(tmp_path, monkeypatch, capsys, change, with_gap):
+    import json
+    import socket
+    from cash_cow.data import sha256
+    from cash_cow.intraday import halt_audit, input_audit
+    from test_intraday_input_audit import write_cache
+
+    monkeypatch.setattr(socket.socket, 'connect', lambda *_: pytest.fail('unexpected network access'))
+    minute, daily = write_cache(tmp_path)
+    notice = tmp_path/'configs/historical_mwcb_2020.json'
+    notice.parent.mkdir()
+    notice.write_text(json.dumps({
+        'source': 'https://example.test', 'published': '2022-11-26',
+        'halts': [{'start': '2022-11-22T09:34:00-05:00', 'end_exclusive': '2022-11-22T09:49:00-05:00'}],
+    }))
+    before = {p: sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
+    # Use the fixture's two sessions, optionally including a missing prior day.
+    diagnose = input_audit.diagnose
+    start = '2022-11-22' if with_gap else '2022-11-23'
+    monkeypatch.setattr(input_audit, 'diagnose', lambda m, d, r, *_: diagnose(m, d, r, start, '2022-11-26'))
+
+    def classify(gaps, halts):
+        result = classify_gaps(gaps, halts)
+        if change == 'minute':
+            minute.write_bytes(b'PRIVATE_CHANGED')
+        elif change == 'manifest':
+            daily.with_suffix('.manifest.json').write_bytes(b'PRIVATE_CHANGED')
+        elif change == 'missing_reference':
+            (tmp_path/'data/raw/SPY.csv').unlink()
+        return result
+
+    audit = halt_audit.audit_halts
+    monkeypatch.setattr(halt_audit, 'audit_halts', lambda: audit(tmp_path))
+    monkeypatch.setattr(halt_audit, 'classify_gaps', classify)
+    code = halt_audit.main()
+    output = capsys.readouterr()
+    assert not output.err and 'PRIVATE' not in output.out and str(tmp_path) not in output.out
+    report = json.loads(output.out)
+    if change != 'stable':
+        assert code == 2
+        assert report == {'status': 'review_required', 'issues': ['invalid_or_unreadable_halt_evidence']}
+    else:
+        assert code == (2 if with_gap else 0)
+        assert report['counts']['fully_contained'] == (15 if with_gap else 0)
+        assert report['missing_minutes'] == (390 if with_gap else 0)
+        for key in ('input_source_sha256', 'input_manifest_sha256'):
+            assert len(report[key]) == 3
+            assert all(before[tmp_path/name] == value for name, value in report[key].items())
+        assert before == {p: sha256(p) for p in tmp_path.rglob('*') if p.is_file()}

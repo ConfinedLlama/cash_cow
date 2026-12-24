@@ -7,7 +7,7 @@ import pandas as pd
 from cash_cow.data import ROOT, sha256
 from cash_cow.evidence_json import decode_object
 from .evidence_clock import instant
-from .input_audit import audit_cache
+from .input_audit import audit_cache, verify_bindings
 
 
 def _intervals(rows, minute_grid=False):
@@ -60,12 +60,16 @@ def audit_halts(root=ROOT):
     digest = hashlib.sha256(raw).hexdigest()
     reference = decode_object(raw)
     result = classify_gaps(diagnostic['missing_intervals'], reference['halts'])
+    # Recheck the prices and their manifests after the join. The cache audit
+    # alone cannot catch files replaced while classifying missing minutes.
+    verify_bindings(root, diagnostic)
     if sha256(reference_path) != digest:
         raise ValueError('Halt notice changed during audit')
     result.update({
         'status': diagnostic['status'],
         'unchanged_input_issues': diagnostic['issues'],
         'input_source_sha256': diagnostic['source_sha256'],
+        'input_manifest_sha256': diagnostic['manifest_sha256'],
         'halt_reference_sha256': digest,
         'halt_source': reference['source'],
         'halt_source_published': reference['published'],
