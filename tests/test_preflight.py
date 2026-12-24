@@ -1,5 +1,6 @@
 """Synthetic operational snapshots; no trading or model calls."""
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -156,6 +157,12 @@ def cli(tmp_path, monkeypatch):
     digest = model_fingerprint(json.loads(config.read_bytes()))
     proof.write_text(json.dumps({'status': 'passed', 'fingerprint': digest}))
     local, broker, telemetry, clock = inputs()[:4]
+    state_path = proof.parent / 'state.json'
+    state_path.write_text(json.dumps({
+        'orders': {}, 'halt': None, 'account_fingerprint': 'original', 'initial_broker_cash': 5000,
+        'fingerprint': 'frozen', 'sessions': {'2026-11-15': {'blocked': None}},
+    }))
+    broker['state_sha256'] = hashlib.sha256(state_path.read_bytes()).hexdigest()
     decisions = {'as_of': NOW.isoformat(), 'status': 'integrity_checks_passed',
                  'errors': {}, 'subscription_attempts': {}}
     monkeypatch.setattr(sys, 'argv', ['preflight'])
@@ -386,3 +393,72 @@ def test_cli_invalid_age_keeps_independent_diagnostics(cli, capsys, age):
     assert result['issues'] == ['heartbeat_not_fresh']
     assert result['heartbeat_age_at_completion_seconds'] is None
     assert result['news_age_at_completion_seconds'] == 90
+
+
+@pytest.mark.parametrize('change', [
+    'pending', 'halt', 'missing', 'corrupt', 'binding', 'duplicate', 'session_block',
+    'stop', 'dangling_stop', 'needs_attention', 'stopped',
+])
+def test_cli_rechecks_trading_controls_after_clock(cli, capsys, change):
+    _, proof = cli
+    state = proof.parent / 'state.json'
+    marker = proof.parent / 'STOP'
+
+    def clock():
+        ledger = json.loads(state.read_bytes())
+        if change == 'pending':
+            ledger['orders']['PRIVATE'] = {'payload': {}}
+        elif change == 'halt':
+            ledger['halt'] = 'PRIVATE'
+        elif change == 'session_block':
+            ledger['sessions']['2026-11-15']['blocked'] = 'PRIVATE'
+        elif change in {'needs_attention', 'stopped'}:
+            ledger['last_event'] = {'kind': change, 'detail': 'PRIVATE'}
+        elif change == 'binding':
+            ledger['account_fingerprint'] = 'PRIVATE'
+        elif change == 'missing':
+            state.unlink()
+        elif change == 'corrupt':
+            state.write_text('PRIVATE')
+        elif change == 'duplicate':
+            state.write_text('{"halt":"PRIVATE",' + state.read_text()[1:])
+        elif change == 'stop':
+            marker.write_text('PRIVATE')
+        elif change == 'dangling_stop':
+            marker.symlink_to('PRIVATE')
+        if change in {'pending', 'halt', 'session_block', 'binding', 'needs_attention', 'stopped'}:
+            state.write_text(json.dumps(ledger))
+        return inputs()[3]
+
+    preflight.PaperClient.return_value.clock.side_effect = clock
+    issue = ('stop_marker_requires_review' if change in {'stop', 'dangling_stop'}
+             else 'reconciliation_state_changed_or_unavailable')
+    assert run_cli(capsys)['issues'] == [issue]
+    if change == 'stop':
+        assert marker.read_text() == 'PRIVATE'
+    elif change == 'dangling_stop':
+        assert marker.is_symlink()
+    elif change == 'missing':
+        assert not state.exists()
+    else:
+        assert 'PRIVATE' in state.read_text()
+
+
+def test_cli_allows_routine_journal_poll_during_clock(cli, capsys):
+    _, proof = cli
+    state = proof.parent / 'state.json'
+
+    def clock():
+        ledger = json.loads(state.read_bytes())
+        ledger['last_event'] = {'kind': 'observation', 'at': NOW.isoformat()}
+        ledger['sessions']['2026-11-15']['last_nav'] = 2000
+        state.write_text(json.dumps(ledger, sort_keys=True))
+        return inputs()[3]
+
+    preflight.PaperClient.return_value.clock.side_effect = clock
+    assert run_cli(capsys, expected_code=0)['issues'] == []
+
+
+def test_cli_binds_broker_reader_to_checked_journal(cli, capsys):
+    preflight.broker_audit.audit.return_value['state_sha256'] = '0' * 64
+    assert run_cli(capsys)['issues'] == ['reconciliation_state_changed_or_unavailable']

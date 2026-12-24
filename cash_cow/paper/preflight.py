@@ -1,6 +1,7 @@
 """Combined read-only operational checks. Does not submit, restart or clear state."""
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -67,9 +68,9 @@ def local_allowance(decisions, config, now, *, started_at=None):
     return result
 
 
-def summarize(local, broker, telemetry, clock, model_matches, started_at, now, allowance):
+def summarize(local, broker, telemetry, clock, model_matches, started_at, now, allowance, *, control_issues=()):
     """Fail closed on incomplete checks; retain prior session incidents separately."""
-    issues, past = [], []
+    issues, past = list(control_issues), []
 
     if not 0 <= (now-started_at).total_seconds() <= 30:
         issues.append('check_window_exceeded_30_seconds')
@@ -182,6 +183,45 @@ def _unchanged(path, snapshot):
         return False
 
 
+class _JournalControls(NamedTuple):
+    sha256: str
+    controls: str
+
+
+def _journal_controls(directory):
+    """Keep the broker's ownership and order checks valid through the last read."""
+    try:
+        raw = _snapshot(directory / 'state.json').raw
+        state = decode_object(raw)
+        # The runner updates marks and heartbeat timestamps between checks.
+        # Compare risk and ownership fields separately from those routine writes.
+        fields = ('blocked', 'closed', 'partial_attendance', 'unresolved_at_close')
+        if any(not isinstance(row, dict) for row in state['sessions'].values()):
+            return None
+        sessions = {
+            day: {key: row[key] for key in fields if key in row}
+            for day, row in state['sessions'].items()
+        }
+        controls = {key: state[key] for key in broker_audit.CORE_FIELDS}
+        controls['sessions'] = sessions
+        kind = state.get('last_event', {}).get('kind')
+        controls['last_alert'] = kind if kind in ('stopped', 'needs_attention') else None
+        return _JournalControls(hashlib.sha256(raw).hexdigest(), json.dumps(controls, sort_keys=True))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def _stop_absent(directory):
+    # A dangling symlink or an unreadable marker cannot establish a clear stop.
+    try:
+        (directory / 'STOP').lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def inspect(root, *, client=None):
     root = Path(root)
     directory = root / 'data/telemetry/paper_ai_v1'
@@ -212,7 +252,9 @@ def inspect(root, *, client=None):
             return call()
         except Exception:
             return {}
+    clear_at_start = _stop_absent(directory)
     local = checked(lambda: readiness.inspect(root, config='paper_ai_v1'))
+    before = _journal_controls(directory)
     broker = checked(lambda: broker_audit.audit(directory, cfg, client))
     telemetry = checked(lambda: health.audit(directory))
     decisions = checked(lambda: decision_audit.audit(directory, cfg))
@@ -228,9 +270,17 @@ def inspect(root, *, client=None):
         model_matches = False
     if not _unchanged(config_path, config_snapshot):
         return {'status': 'attention_required', 'issues': ['configuration_changed_during_preflight']}
+    after = _journal_controls(directory)
+    issues = []
+    if (before is None or after is None or before.controls != after.controls
+            or broker.get('state_sha256') not in (before.sha256, after.sha256)):
+        issues.append('reconciliation_state_changed_or_unavailable')
+    if not clear_at_start or not _stop_absent(directory):
+        issues.append('stop_marker_requires_review')
     finished = datetime.now(timezone.utc)
     allowance = local_allowance(decisions, cfg, finished, started_at=started)
-    return summarize(local, broker, telemetry, clock, model_matches, started, finished, allowance)
+    return summarize(local, broker, telemetry, clock, model_matches, started, finished, allowance,
+                     control_issues=issues)
 
 
 def main():
