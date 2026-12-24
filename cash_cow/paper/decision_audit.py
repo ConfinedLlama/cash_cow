@@ -144,6 +144,21 @@ def audit(directory, config, now=None):
                 errors['decision_usage_mismatch'] += 1
             if status == 'pending' and (now-observed).total_seconds() > config['ai']['proposal_ttl_seconds']:
                 errors['expired_pending_decision'] += 1
+            # The writer persists the context before requesting a proposal.
+            # Unfinished attempts must obey the same information cutoff.
+            for item in context['news']:
+                first = timestamp(item['first_observed_at'])
+                published = provider_timestamp(item['published_at'])
+                updated = provider_timestamp(item['updated_at'])
+                if not (published <= updated <= (first, 0) and first <= observed):
+                    errors['noncausal_packet_news'] += 1
+            quote, remainder_ns = provider_timestamp(context['quote']['t'])
+            # Compare integer nanoseconds so flooring a timestamp cannot move
+            # a quote just beyond the future tolerance back onto its boundary.
+            age_us = (observed - quote) // timedelta(microseconds=1)
+            age_ns = age_us * 1000 - remainder_ns
+            if not -5_000_000_000 <= age_ns <= config['max_quote_age_seconds'] * 1_000_000_000:
+                errors['invalid_packet_quote_age'] += 1
             if status != 'completed':
                 continue
             proposal = validate_proposal(record['proposal'], context)
@@ -154,22 +169,9 @@ def audit(directory, config, now=None):
             latencies.append(latency)
             if latency > config['ai']['proposal_ttl_seconds']:
                 errors['late_completed_decision'] += 1
-            for item in context['news']:
-                first = timestamp(item['first_observed_at'])
-                published = provider_timestamp(item['published_at'])
-                updated = provider_timestamp(item['updated_at'])
-                if not (published <= updated <= (first, 0) and first <= observed):
-                    errors['noncausal_packet_news'] += 1
             news_packets += bool(context['news'])
             cited_packets += bool(proposal['news_ids'])
-            quote, remainder_ns = provider_timestamp(context['quote']['t'])
-            # Compare integer nanoseconds so flooring a timestamp cannot move
-            # a quote just beyond the future tolerance back onto its boundary.
-            age_us = (observed - quote) // timedelta(microseconds=1)
-            age_ns = age_us * 1000 - remainder_ns
             quote_ages.append(age_ns / 1_000_000_000)
-            if not -5_000_000_000 <= age_ns <= config['max_quote_age_seconds'] * 1_000_000_000:
-                errors['invalid_packet_quote_age'] += 1
             actions[proposal['action']] += 1
             sessions[day][proposal['action']] += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):

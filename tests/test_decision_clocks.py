@@ -75,3 +75,30 @@ def test_cli_compares_quote_age_before_rendering_seconds(tmp_path, time, age, va
     if not valid:
         issue = 'invalid_decision_record' if age is None else 'invalid_packet_quote_age'
         assert report['errors'] == {issue: 1}
+
+
+@pytest.mark.parametrize('status', ['pending', 'failed'])
+@pytest.mark.parametrize('field,issue', [
+    ('quote', 'invalid_packet_quote_age'),
+    ('news', 'noncausal_packet_news'),
+    ('invalid', 'invalid_decision_record'),
+    ('valid', None),
+])
+def test_cli_checks_attempt_inputs_before_a_response_exists(tmp_path, status, field, issue):
+    from test_decision_audit import provenance_fixture
+
+    path, record = provenance_fixture(tmp_path, status)
+    context = record['context']
+    if field == 'quote':
+        context['quote']['t'] = '2026-11-05T15:57:59.999999999Z'
+    if field == 'news':
+        context['news'][0]['updated_at'] = '2026-11-05T15:59:00.000000001Z'
+    if field == 'invalid':
+        context['news'][0]['first_observed_at'] = 'private-invalid'
+    write(path, record)
+    report = check_cli(tmp_path, issue is None)
+    assert report['errors'] == ({issue: 1} if issue else {})
+    assert report['decision_statuses'] == {status: 1}
+    assert report['completed_packets_with_news'] == report['completed_proposals_citing_news'] == 0
+    assert report['completed_actions'] == {}
+    assert report['response_latency_seconds'] == {'min': None, 'max': None}
