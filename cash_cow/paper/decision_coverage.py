@@ -201,11 +201,70 @@ def lifetime_coverage(intervals, spans):
     }
 
 
-def audit(root, calendar_path, now=None):
+def watchlist_coverage(watchlist, schedule, records):
+    """Compare saved date filters to a reference list, independent of actual news receipt."""
+    events = watchlist["events"]
+    if watchlist["timezone"] != "America/New_York" or not isinstance(events, list) or not events:
+        raise ValueError("invalid_watchlist")
+    expected = {day: [] for day, _, _ in schedule}
+    for event in events:
+        first, last = event["date"], event.get("end_date", event["date"])
+        clock = event["time"]
+        if not health.valid_day(first) or not health.valid_day(last) or last < first:
+            raise ValueError("invalid_event_dates")
+        if clock is not None:
+            # A meeting range with no release time must stay untimed.
+            if first != last or datetime.strptime(clock, "%H:%M").strftime("%H:%M") != clock:
+                raise ValueError("invalid_event_time")
+        for day, rows in expected.items():
+            if first <= day <= last:
+                if event in rows:
+                    raise ValueError("duplicate_event")
+                rows.append(event)
+
+    counts = {day: 0 for day, rows in expected.items() if rows}
+    timing = Counter(before=0, at_or_after=0, untimed=0)
+    completed = 0
+    for record in records:
+        context = record["context"]
+        day = context["session_date"]
+        if context["event_watchlist"] != expected[day]:
+            raise ValueError("watchlist_disagreement")
+        if record["status"] != "completed":
+            continue
+        completed += 1
+        if not expected[day]:
+            continue
+        counts[day] += 1
+        observed = timestamp(context["as_of"]).astimezone(health.NY)
+        for event in expected[day]:
+            if event["time"] is None:
+                timing["untimed"] += 1
+            else:
+                timing["before" if observed.strftime("%H:%M") < event["time"] else "at_or_after"] += 1
+    return {
+        "checked_attempts": len(records),
+        "completed_with_events": sum(counts.values()),
+        "completed_without_events": completed - sum(counts.values()),
+        "completed_by_listed_session": counts,
+        "listed_sessions_without_completions": sum(n == 0 for n in counts.values()),
+        "event_appearances_at_packet_time": dict(timing),
+        "limits": "Comparison to the file checked now. A listed time cannot establish publication, "
+                  "receipt of results or influence on a proposal. One packet can contain several events.",
+    }
+
+
+def audit(root, calendar_path, now=None, *, watchlist=False):
     root, calendar_path = Path(root), Path(calendar_path)
     now = now or datetime.now(timezone.utc)
     directory = root / "data/telemetry/paper_ai_v1"
     before = sources(root, calendar_path)
+    watch_path = root / "configs/event_watchlist_2026.json"
+    if watchlist:
+        if watch_path.is_symlink():
+            raise ValueError("invalid_watchlist_source")
+        watch_raw = watch_path.read_bytes()
+        watch_records = []
     calendar = decode_object(verified_bytes(calendar_path, before))
     cfg = decode_object(verified_bytes(root / "configs/paper_ai_v1.json", before))
     gates = [cfg["entry_cutoff_minutes_before_close"], cfg["flatten_minutes_before_close"]]
@@ -247,6 +306,8 @@ def audit(root, calendar_path, now=None):
     completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
         record = decode_object(verified_bytes(path, before))
+        if watchlist:
+            watch_records.append(record)
         if record["status"] == "completed":
             context = record["context"]
             received = timestamp(record["received_at"])
@@ -346,9 +407,18 @@ def audit(root, calendar_path, now=None):
         "limits": "Potential time until packet expiry inside clock windows. Supersession, state changes "
                   "and risk gates can shorten actual use. No inference of monitoring or execution.",
     }
+    extra = {}
+    if watchlist:
+        if len(watch_records) != decisions["unique_records"]:
+            raise ValueError("changed_watchlist_packets")
+        result = watchlist_coverage(decode_object(watch_raw), schedule, watch_records)
+        if watch_path.is_symlink() or watch_path.read_bytes() != watch_raw:
+            raise ValueError("changed_watchlist")
+        extra["watchlist"] = dict(result, sha256=hashlib.sha256(watch_raw).hexdigest())
     if sources(root, calendar_path) != before:
         raise ValueError("changed_evidence")
     return {
+        **extra,
         "status": "logged_time_partition_complete",
         "as_of": now.isoformat(),
         "sessions": rows,
@@ -378,9 +448,10 @@ def audit(root, calendar_path, now=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calendar", type=Path, required=True)
+    parser.add_argument("--watchlist", action="store_true", help="Check saved event lists against the current calendar")
     args = parser.parse_args()
     try:
-        result = audit(ROOT, args.calendar)
+        result = audit(ROOT, args.calendar, watchlist=args.watchlist)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError):
         result = {"status": "review_required", "issues": ["invalid_or_changed_partition_evidence"]}
     print(json.dumps(result, indent=2, allow_nan=False))
