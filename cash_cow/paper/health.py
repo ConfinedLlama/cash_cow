@@ -191,11 +191,13 @@ def audit(directory, now=None):
     if news_gap:
         issues.append("news_coverage_gap")
 
+    tail = None
     events, diagnostics, malformed = [], [], 0
     try:
         raw = (directory / "events.jsonl").read_bytes()
         hashes["events.jsonl"] = hashlib.sha256(raw).hexdigest()
         for line in raw.splitlines():
+            tail = None
             try:
                 event = decode_object(line)
                 at = timestamp(event["at"])
@@ -207,10 +209,20 @@ def audit(directory, now=None):
                 if kind == 'ai_proposal' and action is None:
                     issues.append('invalid_proposal_action')
                 diagnostics.append((at, kind, fault, action))
+                tail = event
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 malformed += 1
     except OSError:
         issues.append("unreadable:events.jsonl")
+    # The runner appends the same event before saving state. Compare the last
+    # physical line before sorting, including details and JSON scalar types.
+    # Separate reads can race a writer, so report a mismatch without rewriting
+    # either file or discarding the independently observed historical gaps.
+    try:
+        if last and json.dumps(last, sort_keys=True) != json.dumps(tail, sort_keys=True):
+            issues.append("heartbeat_journal_mismatch")
+    except (ValueError, RecursionError):
+        issues.append("heartbeat_journal_mismatch")
     if malformed:
         issues.append("malformed_or_future_events")
     if any(a[0] > b[0] for a, b in zip(events, events[1:])):

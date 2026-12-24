@@ -182,7 +182,7 @@ def test_invalid_session_cannot_establish_coverage_from_empty_journal(tmp_path, 
     (tmp_path/'events.jsonl').write_text('')
     result = audit(tmp_path, NOW)
     assert result['status'] == 'review_required'
-    assert result['issues'] == ['invalid_session_interval:2026-11-04']
+    assert set(result['issues']) == {'heartbeat_journal_mismatch', 'invalid_session_interval:2026-11-04'}
     assert not result['sessions']
 
 
@@ -284,3 +284,47 @@ def test_monitoring_gap_actions_are_visible_without_claiming_detection_time(tmp_
     assert result['first_problem_category']=='monitoring_gap'
     assert result['problem_event_counts']=={'monitoring_gap':1}
     assert result['first_entry_block_at'] is None  # Distinct event, not invented.
+
+
+@pytest.mark.parametrize("change", ["empty", "older", "fault", "flag", "reordered_keys"])
+def test_cli_checks_heartbeat_against_last_physical_event(tmp_path, monkeypatch, capsys, change):
+    import sys
+    from cash_cow.paper import health
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    directory = tmp_path / "data/telemetry/paper_ai_v1"
+    directory.mkdir(parents=True)
+    state = fixture(directory)
+    last = state["last_event"]
+    last["flag"] = True
+    (directory / "state.json").write_text(json.dumps(state))
+    tail = dict(reversed(list(last.items())))
+    if change == "older":
+        tail["at"] = (NOW - timedelta(minutes=5)).isoformat()
+    elif change == "fault":
+        tail.update(kind="needs_attention", reason="private-broker-error")
+    elif change == "flag":
+        tail["flag"] = 1
+    lines = [] if change == "empty" else [tail]
+    if change == "fault":
+        lines.insert(0, last)  # Same instant, but the journal advanced.
+    journal = directory / "events.jsonl"
+    journal.write_text("".join(json.dumps(row) + "\n" for row in lines))
+    before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    monkeypatch.setattr(health, "__file__", str(tmp_path / "cash_cow/paper/health.py"))
+    monkeypatch.setattr(health, "datetime", Clock)
+    monkeypatch.setattr(sys, "argv", ["health", "--config", "paper_ai_v1"])
+    with pytest.raises(SystemExit) as error:
+        health.main()
+    output = capsys.readouterr()
+    assert not output.err and "private-" not in output.out
+    result = json.loads(output.out)
+    valid = change == "reordered_keys"
+    assert error.value.code == (0 if valid else 2)
+    assert result["issues"] == ([] if valid else ["heartbeat_journal_mismatch"])
+    assert result["heartbeat_age_seconds"] == 0
+    assert before == {p: p.read_bytes() for p in before}
