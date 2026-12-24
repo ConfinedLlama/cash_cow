@@ -394,3 +394,60 @@ def test_cli_preserves_legacy_and_valid_cumulative_executions(tmp_path, case):
     assert counts['filled_notional_usd'] == (301 if has_sale else 202)
     assert counts['modeled_fill_cost_usd'] == pytest.approx(.8602 if has_sale else .4404)
     assert report['nonterminal_order_intents'] == int(case in ('partial', 'pending'))
+
+
+@pytest.mark.parametrize("reply,valid", [
+    ({}, False),
+    ({"bars": []}, False),
+    ({"bars": {"PRIVATE": []}}, False),
+    ({"bars": {"SPY": [], "PRIVATE": []}}, False),
+    ({"bars": {"SPY": False}}, False),
+    ({"bars": {"SPY": {}}}, False),
+    ({"bars": {}, "next_page_token": 0}, False),
+    ({"bars": {}, "next_page_token": ""}, False),
+    ({"bars": {}, "next_page_token": None}, True),
+    ({"bars": {"SPY": []}}, True),
+])
+def test_fetch_cli_distinguishes_empty_minutes_from_invalid_responses(tmp_path, monkeypatch, capsys, reply, valid):
+    import socket
+    from datetime import datetime, timezone
+    from cash_cow.paper import scorecard
+
+    write_fixture(tmp_path)
+    calendar = tmp_path / "calendar.json"
+    first = json.loads(calendar.read_bytes())["sessions"][0]
+    target = tmp_path / "data/research/new.json"
+    requests = []
+
+    class Client:
+        def request(self, method, path, **kwargs):
+            requests.append((method, path))
+            if path == "/v2/calendar":
+                return [first]
+            assert kwargs["params"]["symbols"] == "SPY"
+            return reply
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 4, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(scorecard, "datetime", Clock)
+    monkeypatch.setattr(scorecard, "ROOT", tmp_path)
+    monkeypatch.setattr(scorecard, "PaperClient", Client)
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("unexpected network access"))
+    monkeypatch.setattr(sys, "argv", ["scorecard", "--calendar", str(calendar), "--fetch", str(target)])
+    if valid:
+        scorecard.main()
+        out = capsys.readouterr()
+        assert not out.err
+        result = json.loads(out.out)["sessions"][0]["spy_reference"]
+        assert result["return"] is None and result["missing_minute_count"] == 390
+        assert json.loads(target.read_bytes())["sessions"][0]["bars"] == []
+    else:
+        with pytest.raises(SystemExit) as error:
+            scorecard.main()
+        out = capsys.readouterr()
+        assert error.value.code == 2 and not out.out and "PRIVATE" not in out.err
+        assert not target.exists()
+    assert requests == [("GET", "/v2/calendar"), ("GET", "/v2/stocks/bars")]

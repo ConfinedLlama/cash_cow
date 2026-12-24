@@ -175,9 +175,14 @@ def fetch(client, now):
         })
         # A single SPY session contains at most 390 minute bars. Refuse a
         # truncated/unexpected response rather than accepting partial pages.
-        if response.get('next_page_token'):
+        if not isinstance(response, dict) or response.get('next_page_token') is not None:
             raise ValueError('Unexpected paginated single-session response')
-        bars = (response.get('bars') or {}).get('SPY', []) or []
+        # An empty symbol map is missing coverage. A malformed envelope or
+        # another symbol cannot establish that SPY had no available bars.
+        symbols = response.get('bars')
+        if not isinstance(symbols, dict) or symbols.keys() - {'SPY'}:
+            raise ValueError('Unexpected reference response')
+        bars = symbols.get('SPY', [])
         reference(row, bars)
         days.append({'calendar': row, 'bars': bars, 'received_at': iso(datetime.now(timezone.utc))})
     return {'version': 1, 'source': SOURCE, 'requested_at': iso(now), 'sessions': days}
