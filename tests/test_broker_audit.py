@@ -471,3 +471,31 @@ def test_cli_rechecks_evidence_without_blocking_heartbeat_updates(
     assert code == (2 if issue else 0)
     assert report["status"] == ("review_required" if issue else "reconciliation_checks_passed")
     assert report["issues"] == ([issue] if issue else [])
+
+
+@pytest.mark.parametrize("initial, cash, price, issue", [
+    (5000, "3800.02", "600", None),
+    (5000, "3799.98", "600", None),
+    (5000, "3800.0200000000001", "600", "cash_ledger_mismatch"),
+    (5000, "3799.9799999999999", "600", "cash_ledger_mismatch"),
+    (5000, "3799.98", "599.99999999999999", "cash_ledger_mismatch"),
+    (100000, "98800.02", "600", "runner_cash_tolerance_exceeded"),
+])
+def test_cli_checks_exact_cash_and_preserves_runner_guard(
+    tmp_path, monkeypatch, capsys, initial, cash, price, issue
+):
+    state, cfg, account, positions, entry = filled_entry()
+    state["initial_broker_cash"] = initial
+    account["cash"] = cash
+    entry["broker"]["filled_avg_price"] = price
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, positions)
+    before = journal.read_bytes()
+
+    code, report = run_cli(capsys)
+    assert journal.read_bytes() == before
+    assert code == (2 if issue else 0)
+    assert report["issues"] == ([issue] if issue else [])
+    if issue == "cash_ledger_mismatch":
+        assert abs(report["cash_difference_usd"]) > .02
+    else:
+        assert abs(report["cash_difference_usd"]) == .02

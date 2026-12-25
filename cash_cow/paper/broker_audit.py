@@ -181,12 +181,16 @@ def assess(state, config, account, positions, open_orders):
         # Net the original decimal fills exactly. A tolerance for the runner's
         # floating-point totals must never hide an unrecorded fractional share.
         net_fills = Fraction()
+        net_spend = Fraction()
         for order, order_issues in checked_orders(state['orders']):
             issues.extend(order_issues)
             broker = order.get('broker')
             if broker is not None:
                 filled = Fraction(_execution_number(broker['filled_qty']))
-                net_fills += filled if broker['side'] == 'buy' else -filled
+                if filled:
+                    signed = filled if broker['side'] == 'buy' else -filled
+                    net_fills += signed
+                    net_spend += signed * Fraction(_execution_number(broker['filled_avg_price']))
             if broker is None or broker['status'] not in TERMINAL:
                 pending += 1
         result['pending_intents'] = pending
@@ -218,15 +222,21 @@ def assess(state, config, account, positions, open_orders):
                 issues.append('open_order_snapshot_mismatch')
         if open_orders:
             issues.append('open_orders_require_review')
-        initial = finite(state['initial_broker_cash'])
-        if initial < config['capital']:
+        initial = _execution_number(state['initial_broker_cash'])
+        if initial < _execution_number(config['capital']):
             raise ValueError('invalid_initial_cash')
-        difference = finite(account['cash'])-(initial+cash-config['capital'])
-        if not all(math.isfinite(v) for v in (cash, qty, cost, difference)):
+        # Check the two-cent boundary before rounding for JSON. Preserve a
+        # separate warning if the frozen runner's float math alone blocks it.
+        reported = _execution_number(account['cash'])
+        difference = Fraction(reported) - Fraction(initial) + net_spend
+        runner_difference = float(reported) - (float(initial) + cash - config['capital'])
+        if not all(math.isfinite(v) for v in (cash, qty, cost, difference, runner_difference)):
             raise ValueError('nonfinite_reconciliation')
-        if abs(difference) > .02:
+        if abs(difference) > Fraction(2, 100):
             issues.append('cash_ledger_mismatch')
-        result.update(cash_difference_usd=difference, sleeve_cash_usd=cash,
+        elif abs(runner_difference) > .02:
+            issues.append('runner_cash_tolerance_exceeded')
+        result.update(cash_difference_usd=float(difference), sleeve_cash_usd=cash,
                       ledger_quantity=qty, modeled_cost_usd=cost)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, InvalidOperation):
         issues.append('invalid_reconciliation_input')
