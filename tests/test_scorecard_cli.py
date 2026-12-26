@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from test_scorecard import calendar, snapshot
+from test_scorecard import bars, calendar, snapshot
 
 
 def write_fixture(root):
@@ -402,6 +402,7 @@ def test_cli_preserves_legacy_and_valid_cumulative_executions(tmp_path, case):
     ({"bars": {"PRIVATE": []}}, False),
     ({"bars": {"SPY": [], "PRIVATE": []}}, False),
     ({"bars": {"SPY": False}}, False),
+    ({"bars": {"SPY": bars()[::-1]}}, False),
     ({"bars": {"SPY": {}}}, False),
     ({"bars": {}, "next_page_token": 0}, False),
     ({"bars": {}, "next_page_token": ""}, False),
@@ -451,3 +452,61 @@ def test_fetch_cli_distinguishes_empty_minutes_from_invalid_responses(tmp_path, 
         assert error.value.code == 2 and not out.out and "PRIVATE" not in out.err
         assert not target.exists()
     assert requests == [("GET", "/v2/calendar"), ("GET", "/v2/stocks/bars")]
+
+
+@pytest.mark.parametrize('second_receipt,reverse,valid', [
+    ('2026-11-06T07:00:00-05:00', False, True),  # Equal UTC receipt times.
+    ('2026-11-06T13:00:00+01:00', True, False),
+    ('2026-11-06T12:59:59.999999+01:00', False, False),
+    ('2026-11-06T07:00:00.000001-05:00', False, True),
+])
+def test_cli_validates_sequential_snapshot_chronology(tmp_path, second_receipt, reverse, valid):
+    write_fixture(tmp_path)
+    data = snapshot()
+    data['requested_at'] = '2026-11-06T11:59:59Z'
+    first = data['sessions'][0]
+    first['received_at'] = '2026-11-06T12:00:00Z'
+    day = dict(first['calendar'], date='2026-11-05')
+    minutes = bars(day)
+    if reverse:
+        minutes.reverse()
+    data['sessions'].append(dict(calendar=day, bars=minutes, received_at=second_receipt))
+    (tmp_path / 'reference.json').write_text(json.dumps(data))
+    result = run_cli(tmp_path, 'none')
+    if valid:
+        assert result.returncode == 0
+        rows = json.loads(result.stdout)['sessions']
+        assert [row['spy_reference']['minute_count'] for row in rows[:2]] == [2, 2]
+    else:
+        assert result.returncode == 2
+        assert not result.stdout
+
+
+def test_fetch_cli_stops_before_saving_backward_receipt(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+    from cash_cow.paper import scorecard
+
+    write_fixture(tmp_path)
+    source = tmp_path / 'calendar.json'
+    days = json.loads(source.read_bytes())['sessions'][:2]
+    target = tmp_path / 'data/research/backward.json'
+    seconds = iter([0, 2, 1, 3])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 4, 0, 0, next(seconds), tzinfo=timezone.utc).astimezone(tz)
+
+    class Client:
+        def request(self, method, path, **kwargs):
+            assert method == 'GET'
+            return days if path == '/v2/calendar' else {'bars': {}}
+
+    monkeypatch.setattr(scorecard, 'datetime', Clock)
+    monkeypatch.setattr(scorecard, 'ROOT', tmp_path)
+    monkeypatch.setattr(scorecard, 'PaperClient', Client)
+    monkeypatch.setattr(sys, 'argv', ['scorecard', '--calendar', str(source), '--fetch', str(target)])
+    with pytest.raises(SystemExit) as error:
+        scorecard.main()
+    assert error.value.code == 2 and not capsys.readouterr().out
+    assert not target.exists()

@@ -124,10 +124,14 @@ def reference(row, bars):
     if not isinstance(bars, list):
         raise ValueError('Invalid reference bars')
     indexed = {}
+    previous = None
     for bar in bars:
         at = timestamp(bar['t'])
-        if at in indexed or not opening <= at < closing or at.second or at.microsecond:
-            raise ValueError('Duplicate or out-of-session minute')
+        if previous is not None and at <= previous:
+            raise ValueError('Reference minutes must be strictly ascending')
+        previous = at
+        if not opening <= at < closing or at.second or at.microsecond:
+            raise ValueError('Invalid session minute')
         for field in ('o', 'h', 'l', 'c', 'v'):
             value = bar[field]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -161,6 +165,7 @@ def fetch(client, now):
         raise ValueError('Trial has not started')
     calendar = client.request('GET', '/v2/calendar', params={'start': str(START), 'end': str(end)})
     days, seen = [], set()
+    last_receipt = now
     for row in calendar:
         opening, closing = interval(row)
         if row['date'] in seen or (days and row['date'] <= days[-1]['calendar']['date']):
@@ -184,7 +189,11 @@ def fetch(client, now):
             raise ValueError('Unexpected reference response')
         bars = symbols.get('SPY', [])
         reference(row, bars)
-        days.append({'calendar': row, 'bars': bars, 'received_at': iso(datetime.now(timezone.utc))})
+        receipt = datetime.now(timezone.utc)
+        if receipt < last_receipt:
+            raise ValueError('Reference clock moved backward during sequential requests')
+        last_receipt = receipt
+        days.append({'calendar': row, 'bars': bars, 'received_at': iso(receipt)})
     return {'version': 1, 'source': SOURCE, 'requested_at': iso(now), 'sessions': days}
 
 
@@ -202,6 +211,7 @@ def evaluate(snapshot, session_rows, now, calendar):
     if requested > now:
         raise ValueError('Future snapshot')
     refs, last_day = {}, None
+    last_receipt = requested
     for item in snapshot['sessions']:
         row = item['calendar']
         day = row['date']
@@ -209,11 +219,11 @@ def evaluate(snapshot, session_rows, now, calendar):
         if day not in expected or (opened, closing) != expected[day]:
             raise ValueError('Reference interval disagrees with independent calendar')
         receipt = timestamp(item['received_at'])
-        if closing + timedelta(minutes=15) > requested or not requested <= receipt <= now:
+        if closing + timedelta(minutes=15) > requested or not last_receipt <= receipt <= now:
             raise ValueError('Reference was not a completed-session observation')
         if last_day and day <= last_day:
             raise ValueError('Duplicate or unordered snapshot session')
-        last_day = day
+        last_day, last_receipt = day, receipt
         refs[day] = reference(row, item['bars'])
     exports = {r['session_date']: r for r in session_rows}
     if len(exports) != len(session_rows):
