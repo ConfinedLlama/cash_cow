@@ -70,6 +70,10 @@ def compare_incidents(gaps, reference, now=None):
             raise ValueError('Invalid incident precision')
         source = item['source']
         published, observed = _timestamp(source['published_at']), _timestamp(source['first_observed_at'])
+        # An earlier bulletin may be updated. The observed source version
+        # cannot establish a future endpoint as a completed incident.
+        if end is not None and end > observed:
+            raise ValueError('Incident end follows source observation')
         url = urlsplit(source['url'])
         if (not start <= published <= observed <= now or url.scheme != 'https' or not url.netloc
                 or url.username is not None or url.password is not None

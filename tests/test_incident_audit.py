@@ -189,3 +189,30 @@ def test_one_nanosecond_inside_first_minute_remains_partial():
     result = compare_incidents([gap()], rows, NOW)['unique_minute_categories']
     assert result['reported_unavailability_full_minute'] == 4
     assert result['reported_unavailability_partial_minute'] == 1
+
+
+@pytest.mark.parametrize('kind,observed,end,category', [
+    ('reported_unavailability', '2021-05-05T15:27:01Z', '2021-05-05T15:32:21Z', None),
+    ('intermittent_disruption', '2021-05-05T11:32:20.999999999-04:00', '2021-05-05T15:32:21Z', None),
+    ('reported_unavailability', '2021-05-05T11:32:21-04:00', '2021-05-05T15:32:21Z',
+     'reported_unavailability_full_minute'),
+    ('intermittent_disruption', '2021-05-05T15:27:01Z', None, 'unknown_end_same_session_context'),
+])
+def test_cli_requires_restoration_by_source_observation(tmp_path, kind, observed, end, category):
+    # A bulletin can precede restoration. Its captured version cannot confirm
+    # a restoration that was still in the future when the version was seen.
+    record = incident(kind=kind, end=end)
+    record['source'].update(published_at='2021-05-05T15:27:00Z', first_observed_at=observed)
+    path = tmp_path / 'reference.json'
+    raw = json.dumps(reference(record))
+    path.write_text(raw)
+    result = subprocess.run([sys.executable, '-B', '-c', CLI, str(path)], capture_output=True,
+                            text=True, cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 2 and not result.stderr
+    assert path.read_text() == raw
+    parsed = json.loads(result.stdout)
+    if category is None:
+        assert parsed == {'status': 'review_required', 'issues': ['invalid_or_unreadable_incident_evidence']}
+    else:
+        assert parsed['unchanged_input_issues'] == ['missing_regular_minutes']
+        assert parsed['unique_minute_categories'][category] == 5
