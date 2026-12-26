@@ -301,7 +301,47 @@ def test_off_calendar_rows_do_not_inflate_reference_gaps_or_discrepancies():
         if include_extra:
             reference.loc[extra] = 100.
         result = diagnose(minutes, daily.sort_index(), reference.sort_index(), '2022-11-23', '2022-11-26')
-        assert result['issues'] == ['unexpected_daily_sessions']
+        expected = ['unexpected_daily_sessions']
+        if include_extra:
+            expected.append('unexpected_reference_closes')
+        assert result['issues'] == expected
+        assert result['unexpected_reference_dates'] == (['2022-11-24'] if include_extra else [])
         assert result['missing_reference_dates'] == []
         assert result['compared_daily_sessions'] == 2
         assert result['max_absolute_close_difference_bps'] == 0
+
+
+def test_reference_only_holiday_and_weekend_fail_without_counting_wider_history():
+    minutes, daily, reference = inputs()
+    # Both outer rows are outside the requested half-open interval.
+    for date in ('2015-12-31', '2022-11-24', '2022-11-26', '2022-11-27'):
+        reference.loc[pd.Timestamp(date)] = 500.
+    result = diagnose(minutes, daily, reference.sort_index(), '2022-11-23', '2022-11-27')
+    assert result['status'] == 'review_required'
+    assert result['issues'] == ['unexpected_reference_closes']
+    assert result['unexpected_reference_closes'] == 2
+    assert result['unexpected_reference_dates'] == ['2022-11-24', '2022-11-26']
+    assert result['missing_reference_closes'] == 0
+    assert result['compared_daily_sessions'] == result['requested_sessions'] == 2
+    assert result['close_discrepancies_over_10bps'] == {}
+
+
+def test_cli_exposes_unscheduled_reference_even_when_scheduled_pairs_match(tmp_path):
+    write_cache(tmp_path)
+    path = tmp_path/'data/raw/SPY.csv'
+    frame = pd.read_csv(path, index_col=0)
+    frame.loc['2022-11-24'] = 500.
+    frame.loc['2015-12-31'] = 100.
+    frame.sort_index().to_csv(path)
+    manifest = tmp_path/'data/manifest.json'
+    data = json.loads(manifest.read_bytes())
+    data['files']['SPY'].update(sha256=sha256(path), rows=len(frame), first='2015-12-31')
+    manifest.write_text(json.dumps(data))
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    report = json.loads(result.stdout)
+    assert 'unexpected_reference_closes' in report['issues']
+    assert report['unexpected_reference_dates'] == ['2022-11-24']
+    assert report['unexpected_daily_sessions'] == []
+    assert report['compared_daily_sessions'] == 2
+    assert report['missing_reference_closes'] == report['requested_sessions'] - 2

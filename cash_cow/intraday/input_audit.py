@@ -120,6 +120,10 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
     # Both sources can omit the same scheduled close. Count each against
     # the calendar before comparing only jointly observed regular sessions.
     missing_reference = schedule.index.difference(reference_close.index)
+    # The reference starts in 2006. Only audit unscheduled rows inside the
+    # requested interval, including holidays before or after its sessions.
+    dates = reference_close.index
+    extra_reference = dates[(dates >= start) & (dates < end)].difference(schedule.index)
     paired = schedule.index.intersection(daily_close.index).intersection(reference_close.index)
     discrepancy = difference_bps(reference_close.loc[paired], daily_close.loc[paired])
     bad = discrepancy[discrepancy.abs() > 10]
@@ -129,6 +133,7 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
                              (len(missing_daily), 'missing_daily_sessions'),
                              (len(extra_daily), 'unexpected_daily_sessions'),
                              (len(missing_reference), 'missing_reference_closes'),
+                             (len(extra_reference), 'unexpected_reference_closes'),
                              (len(bad), 'daily_close_difference_exceeds_10bps'),
                              (outside.any(), 'minute_rows_outside_local_date_interval')):
         if condition:
@@ -146,6 +151,8 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
         'unexpected_daily_sessions': [str(d.date()) for d in extra_daily],
         'missing_reference_closes': len(missing_reference),
         'missing_reference_dates': [str(d.date()) for d in missing_reference],
+        'unexpected_reference_closes': len(extra_reference),
+        'unexpected_reference_dates': [str(d.date()) for d in extra_reference],
         'compared_daily_sessions': len(paired),
         'max_absolute_close_difference_bps': float(discrepancy.abs().max()) if discrepancy.notna().any() else None,
         'close_discrepancies_over_10bps': {str(k.date()): float(v) for k, v in bad.items()},
