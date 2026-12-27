@@ -94,6 +94,25 @@ def age_seconds(value, now):
         return None
 
 
+def _valid_news_status(news, now):
+    """A timestamp alone does not verify the collector's last successful poll."""
+    try:
+        success = timestamp(news['last_success'])
+        revisions = news['new_revisions']
+        if (success - timestamp(news['window_start']) != timedelta(minutes=15)
+                or type(revisions) is not int or revisions < 0
+                or type(news['coverage_gap']) is not bool or type(news['truncated']) is not bool
+                or news['trading_effect'] != 'none'):
+            return False
+        # A failure retains the previous poll and adds the failed attempt.
+        if news['error'] is None:
+            return 'last_attempt' not in news
+        return (isinstance(news['error'], str) and bool(news['error'].strip())
+                and success <= timestamp(news['last_attempt']) <= now)
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
 def session_bounds(day):
     """Return the SPY open and possible close instants for a New York trading date."""
     trading_day = date.fromisoformat(day)
@@ -181,13 +200,16 @@ def audit(directory, now=None):
     if (directory / "STOP").exists():
         issues.append("stop_requested")
     news_age = age_seconds(news.get("last_success"), now)
-    news_fresh = news_age is not None and 0 <= news_age <= 600 and not news.get("error")
+    valid_status = _valid_news_status(news, now)
+    if not valid_status and "last_success" in news:
+        issues.append("invalid_news_status")
+    news_fresh = valid_status and news_age is not None and 0 <= news_age <= 600 and news["error"] is None
     if not news_fresh:
         issues.append("news_unavailable")
-    if news.get("truncated"):
+    if news.get("truncated") is True:
         issues.append("news_window_truncated")
     # The last saved gap flag cannot establish present coverage after an outage.
-    news_gap = news_age is None or news_age < 0 or news_age > 900 or bool(news.get("coverage_gap"))
+    news_gap = not valid_status or news_age is None or not 0 <= news_age <= 900 or news["coverage_gap"]
     if news_gap:
         issues.append("news_coverage_gap")
 

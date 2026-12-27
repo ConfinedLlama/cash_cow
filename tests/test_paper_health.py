@@ -13,7 +13,10 @@ def fixture(folder, news_age=0):
     state = {"last_event": {"at": NOW.isoformat(), "kind": "market_closed"}, "orders": {}, "sessions": {}}
     (folder / 'state.json').write_text(json.dumps(state))
     (folder / 'news').mkdir()
-    (folder / 'news/status.json').write_text(json.dumps({'last_success':(NOW-timedelta(seconds=news_age)).isoformat(), 'coverage_gap':False}))
+    success = NOW - timedelta(seconds=news_age)
+    status = dict(last_success=success.isoformat(), window_start=(success-timedelta(minutes=15)).isoformat(),
+                  coverage_gap=False, truncated=False, new_revisions=0, trading_effect='none', error=None)
+    (folder / 'news/status.json').write_text(json.dumps(status))
     (folder / 'events.jsonl').write_text(json.dumps(state['last_event'])+'\n')
     return state
 
@@ -328,3 +331,68 @@ def test_cli_checks_heartbeat_against_last_physical_event(tmp_path, monkeypatch,
     assert result["issues"] == ([] if valid else ["heartbeat_journal_mismatch"])
     assert result["heartbeat_age_seconds"] == 0
     assert before == {p: p.read_bytes() for p in before}
+
+
+@pytest.mark.parametrize('change', [
+    'missing_coverage_gap', 'missing_truncated', 'missing_error', 'missing_window_start',
+    'missing_new_revisions', 'missing_trading_effect',
+    {'coverage_gap': 0}, {'truncated': 0}, {'error': False}, {'error': ''},
+    {'window_start': 'private-clock'}, {'window_start': NOW.isoformat()},
+    {'window_start': '2026-11-05T07:44:59.999999Z'}, {'new_revisions': -1},
+    {'new_revisions': False}, {'new_revisions': 1.0}, {'trading_effect': 'private-value'},
+    {'last_attempt': NOW.isoformat()}, {},
+])
+def test_cli_checks_collector_status_against_success_contract(tmp_path, monkeypatch, capsys, change):
+    import sys
+    from cash_cow.paper import health
+    from cash_cow.paper.news import NewsCollector
+
+    class Client:
+        def news_page(self, start, end, token):
+            return {'news': []}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    folder = tmp_path / 'data/telemetry/paper_ai_v1'
+    folder.mkdir(parents=True)
+    fixture(folder)
+    status = NewsCollector(Client(), folder).collect(NOW)
+    if isinstance(change, str):
+        del status[change.removeprefix('missing_')]
+    else:
+        status.update(change)
+    path = folder / 'news/status.json'
+    path.write_text(json.dumps(status))
+    before = path.read_bytes()
+    monkeypatch.setattr(health, '__file__', str(tmp_path / 'cash_cow/paper/health.py'))
+    monkeypatch.setattr(health, 'datetime', Clock)
+    monkeypatch.setattr(sys, 'argv', ['health', '--config', 'paper_ai_v1'])
+    with pytest.raises(SystemExit) as error:
+        health.main()
+    output = capsys.readouterr()
+    assert not output.err and 'private-' not in output.out
+    assert path.read_bytes() == before
+    result = json.loads(output.out)
+    assert error.value.code == (2 if change else 0)
+    assert result['news_age_seconds'] == 0
+    assert result['news_fresh'] is (not change)
+    assert result['news_coverage_gap_now'] is bool(change)
+    assert result['issues'] == (['invalid_news_status', 'news_unavailable', 'news_coverage_gap'] if change else [])
+
+
+def test_collector_failure_preserves_previous_success_and_truncation(tmp_path):
+    fixture(tmp_path)
+    status_path = tmp_path / 'news/status.json'
+    status = json.loads(status_path.read_bytes())
+    status.update(window_start='2026-11-05T02:45:00-05:00', truncated=True, new_revisions=1)
+    status_path.write_text(json.dumps(status))
+    result = audit(tmp_path, NOW)
+    assert result['news_fresh'] and result['issues'] == ['news_window_truncated']
+    status.update(error='TransportError', last_attempt=(NOW+timedelta(seconds=5)).isoformat())
+    status_path.write_text(json.dumps(status))
+    result = audit(tmp_path, NOW+timedelta(seconds=6))
+    assert not result['news_fresh'] and result['news_age_seconds'] == 6
+    assert result['issues'] == ['news_unavailable', 'news_window_truncated']
