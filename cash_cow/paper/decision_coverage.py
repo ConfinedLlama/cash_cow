@@ -13,6 +13,7 @@ from pathlib import Path
 from statistics import median
 
 from cash_cow.evidence_json import decode_object
+from cash_cow.packet_research.clocks import provider_timestamp
 
 from . import attendance, decision_audit, health, scorecard
 from .client import timestamp
@@ -176,6 +177,46 @@ def first_use_timing(completions, first_events, ttl):
     }
 
 
+def packet_quote_ages(quotes, completions, events, limit):
+    """Age the saved model input, distinct from the runner's per-poll quote."""
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid_quote_age_limit")
+    reads = {}
+    for at, event in events:
+        if event["kind"] == "ai_proposal":
+            reads.setdefault(event["decision_id"], []).append(at)
+    if not reads.keys() <= completions.keys() or quotes.keys() != completions.keys():
+        raise ValueError("unmatched_quote_evidence")
+
+    ages = {name: [] for name in ("packet", "receipt", "first_poll", "last_poll", "all_polls")}
+    crossed = 0
+    threshold = limit * 1_000_000_000
+    for key, (observed, received) in completions.items():
+        instant, tail = provider_timestamp(quotes[key])
+
+        def age_ns(at):
+            return ((at - instant) // timedelta(microseconds=1)) * 1000 - tail
+
+        ages["packet"].append(age_ns(observed))
+        ages["receipt"].append(age_ns(received))
+        # The caller has checked monotonic journal times and proposal identity.
+        if key in reads:
+            values = [age_ns(at) for at in reads[key]]
+            ages["first_poll"].append(values[0])
+            ages["last_poll"].append(values[-1])
+            ages["all_polls"].extend(values)
+            crossed += values[0] <= threshold < values[-1]
+    return {
+        "limit_seconds": limit,
+        "decisions_crossing_after_first_poll": crossed,
+        "stages": {name: dict(_seconds_summary([v / 1e9 for v in samples]),
+                              over_limit=sum(v > threshold for v in samples))
+                   for name, samples in ages.items()},
+        "limits": "Age in seconds of the quote saved in the decision packet. Later polls fetch "
+                  "their own quotes. Age here does not establish a trading violation or execution.",
+    }
+
+
 def lifetime_coverage(intervals, spans):
     """Intersect the union of half-open proposal lifetimes with disjoint clock regions."""
     merged = []
@@ -303,6 +344,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
         if event["kind"] == "ai_proposal":
             first_events.setdefault(event["decision_id"], event)
     completion_times = {}
+    packet_quotes = {}
     completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
         record = decode_object(verified_bytes(path, before))
@@ -311,6 +353,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
         if record["status"] == "completed":
             context = record["context"]
             received = timestamp(record["received_at"])
+            packet_quotes[path.stem] = context["quote"]["t"]
             completion_times[path.stem] = (timestamp(context["as_of"]), received)
             first = first_events.get(path.stem)
             bar_close = timestamp(context["features"]["bar"]) + timedelta(minutes=1)
@@ -436,6 +479,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
         "feature_slots": {**slot_totals, "longest_empty_run": longest},
         "first_use_timing": timing,
         "proposal_lifetime": lifetime,
+        "packet_quote_age": packet_quote_ages(packet_quotes, completion_times, events, cfg["max_quote_age_seconds"]),
         "decision_manifest_sha256": decisions["manifest_sha256"],
         "state_sha256": before[directory / "state.json"],
         "events_sha256": before[directory / "events.jsonl"],

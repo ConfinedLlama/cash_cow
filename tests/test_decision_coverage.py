@@ -265,6 +265,9 @@ def test_no_poll_leaves_first_use_unavailable_even_with_receipt(tmp_path, with_d
         path.write_text(path.read_text().splitlines()[-1])
     result = cli(tmp_path)
     assert result.returncode == 0, result.stderr
+    ages = json.loads(result.stdout)["packet_quote_age"]["stages"]
+    assert ages["receipt"]["count"] == int(with_decision)
+    assert ages["first_poll"]["median"] is None and ages["last_poll"]["count"] == 0
     life = json.loads(result.stdout)["proposal_lifetime"]
     assert life["from_receipt"]["seconds"] == (116 if with_decision else 0)
     assert life["from_first_poll"]["seconds"] == 0
@@ -319,3 +322,30 @@ def test_clipped_union_across_regions_handles_nesting_repeats_and_touching_inter
     assert lifetime_coverage([(at(-10), at(0)), (at(30), at(45))], spans)["seconds"] == 0
     with pytest.raises(ValueError):
         lifetime_coverage([(at(2), at(1))], spans)
+
+
+@pytest.mark.parametrize("clock,expired", [
+    ("15:58:59.999999999", 1), ("15:59:00", 0), ("15:59:00.000000001", 0),
+])
+def test_cli_original_quote_ages_across_repeated_polls(tmp_path, clock, expired):
+    fixture(tmp_path)
+    folder = tmp_path / "data/telemetry/paper_ai_v1"
+    packet = next((folder / "ai_decisions").glob("*.json"))
+    record = json.loads(packet.read_bytes())
+    record["context"]["quote"]["t"] = "2026-11-05T" + clock + "Z"
+    packet.write_text(json.dumps(record))
+    path = folder / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[2]["at"] = "2026-11-05T16:00:01Z"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    result = cli(tmp_path)
+    assert result.returncode == 0
+    report = json.loads(result.stdout)["packet_quote_age"]
+    stages = report["stages"]
+    assert report["limit_seconds"] == 60
+    assert stages["packet"]["over_limit"] == stages["receipt"]["over_limit"] == 0
+    assert stages["first_poll"]["over_limit"] == expired
+    assert stages["last_poll"]["over_limit"] == 1
+    assert stages["all_polls"]["over_limit"] == 1 + 2 * expired
+    assert stages["all_polls"]["count"] == 3 and stages["last_poll"]["count"] == 1
+    assert report["decisions_crossing_after_first_poll"] == 1 - expired
