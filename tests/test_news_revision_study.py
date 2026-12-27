@@ -197,3 +197,56 @@ def test_citation_can_be_lost_only_at_a_contested_boundary(tmp_path, monkeypatch
     assert bounds['all_packets']['packets_losing_all'] == 1
     assert bounds['all_packets']['minimum_retained'] == 0
     assert not any(bounds['gap_packets'].values())
+
+
+def test_cli_reuse_distinguishes_revision_changes_from_id_changes(tmp_path, monkeypatch, capsys):
+    old = story(tmp_path, 1, minutes=2)
+    revised = story(tmp_path, 1, minutes=-1, text='private revision')
+    others = [story(tmp_path, key, minutes=-2) for key in range(2, 10)]
+    latest = story(tmp_path, 1, minutes=-3, text='private second revision')
+    for i, items in enumerate(([old], [revised], others, [latest] + others[:7])):
+        packet(tmp_path, items)
+        path = tmp_path / 'ai_decisions/fixture.json'
+        record = json.loads(path.read_bytes())
+        record['context']['as_of'] = (NOW + timedelta(minutes=i)).isoformat()
+        record['context']['news_health']['coverage_gap'] = i == 3
+        record['proposal'] = {'news_ids': ['1', '1'] if i != 2 else []}
+        path.with_name(f'{4-i}.json').write_text(json.dumps(record))
+        path.unlink()
+    result = run(tmp_path, monkeypatch, capsys)['reuse']
+    assert result['status'] == 'measured'
+    all_rows, gap = result['all_packets'], result['gap_packets']
+    assert all_rows['packets'] == 4 and gap['packets'] == 1
+    assert all_rows['first_packets'] == all_rows['identical_sets'] == all_rows['disjoint_sets'] == 1
+    assert all_rows['partial_overlap'] == gap['partial_overlap'] == 1
+    assert all_rows['appearances'] == dict(first=9, immediate_same=7, immediate_changed=1,
+                                           return_same=0, return_changed=1)
+    assert all_rows['cited'] == dict(first=1, immediate_same=0, immediate_changed=1,
+                                     return_same=0, return_changed=1)
+    assert gap['cited']['return_changed'] == gap['appearances']['return_changed'] == 1
+    assert gap['appearances']['immediate_same'] == 7
+
+
+def test_cli_does_not_order_equal_instants_by_filename(tmp_path, monkeypatch, capsys):
+    path = setup_packet(tmp_path)
+    second = json.loads(path.read_bytes())
+    second['context']['as_of'] = '2024-05-06T10:00:00-04:00'
+    path.with_name('other.json').write_text(json.dumps(second))
+    result = run(tmp_path, monkeypatch, capsys)
+    assert result['reuse'] == {'status': 'unavailable_tied_cutoffs'}
+    assert result['counts']['appearances'] == 2
+
+
+def test_reuse_resets_on_new_york_midnight_and_keeps_empty_packets():
+    def row(at, *keys):
+        return dict(context=dict(as_of=at, news=[dict(id=k) for k in keys],
+                                 news_health=dict(coverage_gap=False)), proposal=dict(news_ids=[]))
+
+    result = study._reuse([
+        row('2024-05-06T23:58:00Z', '7'), row('2024-05-07T00:00:00Z'),
+        row('2024-05-07T03:59:59Z', '7'), row('2024-05-07T04:00:00Z', '7'),
+    ])['all_packets']
+    assert result['first_packets'] == result['empty_pairs'] == 2
+    assert result['appearances']['first'] == 2
+    assert result['appearances']['return_same'] == 1
+    assert result['disjoint_sets'] == result['identical_sets'] == 0

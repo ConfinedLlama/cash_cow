@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from cash_cow.evidence_json import decode_object
 from cash_cow.packet_research.clocks import provider_timestamp, timestamp
@@ -37,6 +38,7 @@ def compare(directory):
     result = _measure(archive, packets)
     freshness = _freshness(archive, packets)
     bounds = _citation_bounds(archive, packets)
+    reuse = _reuse(packets)
     if (bounds['all_packets']['saved'] != result['cited']
             or bounds['all_packets']['boundary_ties'] != verified['counts']['packets_with_boundary_ties']):
         raise ValueError('inconsistent_citation_denominator')
@@ -44,11 +46,62 @@ def compare(directory):
     if after != verified or result['appearances'] != verified['counts']['matched_items']:
         raise ValueError('archive_changed')
     return dict(as_of=now.isoformat(), manifest_sha256=digest, counts=dict(result),
-                freshness=freshness, freshness_minutes=15, citation_bounds=bounds,
+                freshness=freshness, freshness_minutes=15, citation_bounds=bounds, reuse=reuse,
                 limits='Citation bounds vary ties independently in each packet, with no model replay. '
                        'Freshness includes the lower boundary for each saved revision. '
                        'Final observations are a retrospective control. Poll start does not prove receipt. '
                        'Tied latest observations count toward exposure but have no chosen revision.')
+
+
+def _reuse(packets):
+    """Compare adjacent saved packets and each ID's last exposure on the same NY date."""
+    ny = ZoneInfo('America/New_York')
+    by_time = {}
+    for packet in packets:
+        at = timestamp(packet['context']['as_of'])
+        if at in by_time:
+            return {'status': 'unavailable_tied_cutoffs'}
+        by_time[at] = packet
+
+    classes = ('first', 'immediate_same', 'immediate_changed', 'return_same', 'return_changed')
+    groups = {name: dict(packets=0, first_packets=0, identical_sets=0, partial_overlap=0,
+                         disjoint_sets=0, empty_pairs=0, appearances=dict.fromkeys(classes, 0),
+                         cited=dict.fromkeys(classes, 0))
+              for name in ('all_packets', 'gap_packets')}
+    day, previous, seen = None, None, {}
+    for at, packet in sorted(by_time.items()):
+        current_day = at.astimezone(ny).date()
+        if current_day != day:
+            day, previous, seen = current_day, None, {}
+        ctx = packet['context']
+        current = {item['id']: item for item in ctx['news']}
+        cited = set(packet['proposal']['news_ids'])
+        if previous is None:
+            relation = 'first_packets'
+        elif not current or not previous:
+            relation = 'empty_pairs'
+        elif current.keys() == previous:
+            relation = 'identical_sets'
+        elif previous.isdisjoint(current):
+            relation = 'disjoint_sets'
+        else:
+            relation = 'partial_overlap'
+        selected = [groups['all_packets']]
+        if ctx['news_health']['coverage_gap']:
+            selected.append(groups['gap_packets'])
+        for group in selected:
+            group['packets'] += 1
+            group[relation] += 1
+            for key, item in current.items():
+                kind = 'first'
+                if key in seen:
+                    kind = 'immediate' if key in previous else 'return'
+                    kind += '_same' if item == seen[key] else '_changed'
+                group['appearances'][kind] += 1
+                group['cited'][kind] += key in cited
+        previous = set(current)
+        seen.update(current)
+    return dict(status='measured', **groups)
 
 
 def retention_bounds(newer_citations, tied_citations, tied, slots):
