@@ -147,3 +147,58 @@ def test_cli_rejects_ambiguous_reference_sessions(cache, module, case, capsys):
     before = (sha256(path), sha256(manifest))
     assert_review(module, capsys)
     assert before == (sha256(path), sha256(manifest))
+
+
+@pytest.mark.parametrize('omitted', [0, 1])
+def test_cli_truncated_daily_edge_does_not_shrink_session_count(cache, capsys, omitted):
+    _, daily, _ = cache
+    rows = pd.read_csv(daily)
+    missing = rows.timestamp.iloc[omitted][:10]
+    rows.drop(index=omitted).to_csv(daily, index=False)
+    path = daily.with_suffix('.manifest.json')
+    manifest = json.loads(path.read_bytes())
+    manifest.update(rows=1, sha256=sha256(daily))
+    path.write_text(json.dumps(manifest))
+    before = (sha256(daily), sha256(path))
+    assert close_audit.main() == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out['input_issues'] == ['missing_daily_sessions']
+    assert out['sessions'] == 2 and out['compared_daily_sessions'] == 1
+    assert out['missing_daily_sessions'] == [missing]
+    assert out['missing_reference_dates'] == []
+    assert 'comparisons' not in out and 'original_daily_discrepancies' not in out
+    assert before == (sha256(daily), sha256(path))
+
+
+def test_cli_incomplete_reference_reports_missing_date_without_partial_totals(cache, capsys):
+    _, _, reference = cache
+    pd.read_csv(reference).iloc[:1].to_csv(reference, index=False)
+    manifest = reference.parents[1]/'manifest.json'
+    data = json.loads(manifest.read_bytes())
+    data['files']['SPY'].update(rows=1, sha256=sha256(reference), last='2022-11-23')
+    manifest.write_text(json.dumps(data))
+    assert close_audit.main() == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out['input_issues'] == ['missing_reference_closes']
+    assert out['sessions'] == 2 and out['compared_daily_sessions'] == 1
+    assert out['missing_daily_sessions'] == []
+    assert out['missing_reference_dates'] == ['2022-11-25']
+    assert 'comparisons' not in out
+
+
+@pytest.mark.parametrize('case', ['manifest_changed', 'wrong_total'])
+def test_cli_denominator_review_does_not_bypass_evidence_checks(cache, monkeypatch, capsys, case):
+    original = close_audit.audit_cache
+
+    def change(root):
+        baseline = original(root)
+        baseline['requested_sessions'] += 1
+        if case == 'manifest_changed':
+            path = cache[0].with_suffix('.manifest.json')
+            path.write_bytes(path.read_bytes() + b' ')
+        else:
+            baseline['compared_daily_sessions'] += 1
+        return baseline
+
+    monkeypatch.setattr(close_audit, 'audit_cache', change)
+    assert_review(close_audit, capsys)

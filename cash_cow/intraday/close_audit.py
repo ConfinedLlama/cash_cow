@@ -70,6 +70,18 @@ def compare_closes(minute, daily, reference):
 
 def audit(root=ROOT):
     baseline = audit_cache(root)
+    provenance = {'status': baseline['status'], 'input_issues': baseline['issues'],
+                  'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256']}
+    # The observed endpoints alone cannot reveal a missing first or last
+    # session. Keep the independently scheduled denominator for both feeds.
+    requested = baseline['requested_sessions']
+    if baseline['compared_daily_sessions'] != requested:
+        verify_bindings(root, baseline)
+        return {**provenance, 'sessions': requested,
+                'compared_daily_sessions': baseline['compared_daily_sessions'],
+                'missing_daily_sessions': baseline['missing_daily_sessions'],
+                'missing_reference_dates': baseline['missing_reference_dates'],
+                'limits': 'Close comparisons withheld because scheduled daily pairs are incomplete.'}
     raw = root/'data/raw/intraday'
     minute = read_bound_csv(root, baseline, raw/'alpaca_SPY_1Min_2016-01-01_2025-01-01.csv.gz',
                             usecols=['timestamp', 'close'])
@@ -79,9 +91,10 @@ def audit(root=ROOT):
     daily.index = pd.DatetimeIndex(pd.to_datetime(daily.pop('timestamp'), utc=True)).tz_convert(NY).tz_localize(None).normalize()
     reference = read_bound_csv(root, baseline, root/'data/raw/SPY.csv', index_col=0, parse_dates=True)
     result = compare_closes(minute.close, daily.close, reference.Close.reindex(daily.index))
+    if result['sessions'] != requested:
+        raise ValueError('Close comparison denominator changed')
     verify_bindings(root, baseline)
-    return {'status': baseline['status'], 'input_issues': baseline['issues'],
-            'source_sha256': baseline['source_sha256'], 'manifest_sha256': baseline['manifest_sha256'], **result}
+    return {**provenance, **result}
 
 
 def main():
