@@ -252,7 +252,12 @@ def audit(directory, config, now=None):
             observed = timestamp(record['context']['as_of'])
             if at > now or at < timestamp(record['received_at']) or not 0 <= (at-observed).total_seconds() <= config['ai']['proposal_ttl_seconds']:
                 errors['invalid_consumption_time'] += 1
-            if event['action'] != record['proposal']['action'] or timestamp(event['as_of']) != observed:
+            # The runner logs the entire proposal on each use. A changed
+            # confidence can affect entry even when the action still matches.
+            proposal = record['proposal']
+            if (timestamp(event['as_of']) != observed
+                    or type(event.get('confidence')) not in (int, float)
+                    or any(event.get(key) != value for key, value in proposal.items())):
                 errors['event_decision_mismatch'] += 1
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
             errors['invalid_event'] += 1

@@ -32,7 +32,7 @@ def fixture(folder, status='completed'):
         slot: {'status': status, 'usage': {'input_tokens': 100, 'output_tokens': 20}},
         'preflight-check': {'status': 'failed'}}})
     event = {'kind': 'ai_proposal', 'decision_id': slot, 'as_of': observed.isoformat(),
-             'at': NOW.isoformat(), 'action': 'HOLD'}
+             'at': NOW.isoformat(), **record['proposal']}
     (folder/'events.jsonl').write_text('\n'.join(json.dumps(event) for _ in range(3)))
     return slot, record
 
@@ -496,3 +496,31 @@ def test_cli_checks_saved_quotes_on_all_attempts(tmp_path, status, bid, ask, val
     assert report['errors'] == ({} if valid else {'invalid_packet_quote_prices': 1})
     assert report['decision_statuses'] == {status: 1}
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('field,value', [
+    ('confidence', .79), ('confidence', True), ('rationale', 'private-alternative'),
+    ('news_ids', ['private-news']), ('news_ids', None), ('rationale', None),
+    ('confidence', None),
+])
+def test_cli_rechecks_full_proposal_on_every_poll(tmp_path, field, value):
+    path, record = provenance_fixture(tmp_path)
+    if value is True:
+        record['proposal']['confidence'] = 1
+        write(path, record)
+    journal = path.parent.parent / 'events.jsonl'
+    rows = [dict(json.loads(line), **record['proposal']) for line in journal.read_text().splitlines()]
+    if value is None:
+        del rows[1][field]
+    else:
+        rows[1][field] = value
+    journal.write_text('\n'.join(map(json.dumps, rows)))
+    before = journal.read_bytes()
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    report = json.loads(result.stdout)
+    assert report['errors'] == {'event_decision_mismatch': 1}
+    assert report['completed_actions'] == {'HOLD': 1}
+    assert report['proposal_events'] == 3 and report['repeated_proposal_events'] == 2
+    assert 'private-' not in result.stdout
+    assert journal.read_bytes() == before

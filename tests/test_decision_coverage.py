@@ -167,7 +167,7 @@ def test_cli_first_consumption_before_open_is_not_counted_twice(tmp_path):
     (directory / "ai_subscription_usage.json").write_text(json.dumps(usage))
     old.unlink()
     (directory / "ai_decisions" / f"{slot}.json").write_text(json.dumps(record))
-    base = {"kind": "ai_proposal", "decision_id": slot, "as_of": context["as_of"], "action": "HOLD"}
+    base = {"kind": "ai_proposal", "decision_id": slot, "as_of": context["as_of"], **record["proposal"]}
     events = [dict(base, at=f"2026-11-05T{time}Z") for time in ("14:29:10", "14:30:00", "14:30:00")]
     (directory / "events.jsonl").write_text("\n".join(json.dumps(event) for event in events))
     result = cli(tmp_path)

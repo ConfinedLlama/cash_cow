@@ -182,7 +182,7 @@ def test_cli_compares_once_per_flat_packet(tmp_path, monkeypatch, capsys, breako
     record["proposal"].update(action="BUY", confidence=0.6 if buy else 0.5999)
     for row in rows:
         if row["kind"] == "ai_proposal":
-            row["action"] = "BUY"
+            row.update(record["proposal"])
     events.write_text("".join(json.dumps(row) + "\n" for row in rows))
     save(packet, record)
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
