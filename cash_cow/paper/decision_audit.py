@@ -37,6 +37,12 @@ def decode(raw):
 def check_provenance(record, config, errors):
     """Compare every v1 attempt against the fields declared by its configuration."""
     ai, context = config['ai'], record['context']
+    # DecisionProvider saves pending requests before it knows either outcome.
+    # Count contradictory fields once per record, even when a value is null.
+    # Keep the declared attempt and continue the independent evidence checks.
+    if ((record['status'] != 'completed' and ('proposal' in record or 'received_at' in record))
+            or (record['status'] != 'failed' and ('error' in record or 'error_type' in record))):
+        errors['decision_status_payload_mismatch'] += 1
     # A full advisor configuration requires all fields. Reduced offline
     # configurations can still check the identity fields they supply.
     # The writer saves the market context before dispatch. A failed request

@@ -25,15 +25,23 @@ def fixture(folder, status='completed'):
                          'first_observed_at': observed.isoformat()}],
                'quote': {'bp': 600, 'ap': 600.1, 't': observed.isoformat()}}
     slot = hashlib.sha256(f"paper_ai_v1:{context['features']['bar']}:0.0".encode()).hexdigest()[:24]
-    record = {'status': status, 'context': context, 'received_at': (observed+timedelta(seconds=4)).isoformat(),
-              'proposal': {'action': 'HOLD', 'confidence': .8, 'rationale': 'private-rationale', 'news_ids': []}}
+    record = {'status': status, 'context': context}
+    if status == 'completed':
+        record.update(received_at=(observed+timedelta(seconds=4)).isoformat(),
+                      proposal={'action': 'HOLD', 'confidence': .8, 'rationale': 'private-rationale', 'news_ids': []})
+    if status == 'failed':
+        record.update(error_type='ValueError', error='private-error')
     write(folder/'ai_decisions'/f'{slot}.json', record)
+    attempt = {'status': status}
+    events = []
+    if status == 'completed':
+        attempt['usage'] = {'input_tokens': 100, 'output_tokens': 20}
+        event = {'kind': 'ai_proposal', 'decision_id': slot, 'as_of': observed.isoformat(),
+                 'at': NOW.isoformat(), **record['proposal']}
+        events = [event] * 3
     write(folder/'ai_subscription_usage.json', {'2026-11-05': {
-        slot: {'status': status, 'usage': {'input_tokens': 100, 'output_tokens': 20}},
-        'preflight-check': {'status': 'failed'}}})
-    event = {'kind': 'ai_proposal', 'decision_id': slot, 'as_of': observed.isoformat(),
-             'at': NOW.isoformat(), **record['proposal']}
-    (folder/'events.jsonl').write_text('\n'.join(json.dumps(event) for _ in range(3)))
+        slot: attempt, 'preflight-check': {'status': 'failed'}}})
+    (folder/'events.jsonl').write_text('\n'.join(map(json.dumps, events)))
     return slot, record
 
 
@@ -79,10 +87,11 @@ def test_mismatched_usage_and_unowned_events_are_reported(tmp_path):
 
 def test_failed_and_expired_pending_trials_stay_visible(tmp_path):
     slot, record = fixture(tmp_path, status='failed')
-    (tmp_path/'events.jsonl').write_text('')
     result = audit(tmp_path, CONFIG, NOW)
+    assert result['errors'] == {}
     assert result['decision_statuses'] == {'failed': 1}
     assert result['completed_actions'] == {}
+    del record['error_type'], record['error']
     record['status'] = 'pending'
     write(tmp_path/'ai_decisions'/f'{slot}.json', record)
     result = audit(tmp_path, CONFIG, NOW+timedelta(minutes=5))
@@ -200,12 +209,12 @@ audit.main()
 """
 
 
-def cli_fixture(root):
+def cli_fixture(root, status='completed'):
     directory = root/'data/telemetry/paper_ai_v1'
     directory.mkdir(parents=True)
     (root/'configs').mkdir()
     write(root/'configs/paper_ai_v1.json', CONFIG)
-    slot, _ = fixture(directory)
+    slot, _ = fixture(directory, status)
     return directory, slot
 
 
@@ -371,22 +380,15 @@ def provenance_fixture(root, status='completed'):
     """Match the identity fields saved by DecisionProvider before dispatch."""
     from cash_cow.paper.ai import PROMPT
 
-    directory, slot = cli_fixture(root)
+    directory, slot = cli_fixture(root, status)
     config = dict(CONFIG, symbol='SPY', feed='iex', capital=2000.0,
                   ai=dict(CONFIG['ai'], enabled=True, model='private-model'))
     write(root/'configs/paper_ai_v1.json', config)
     path = directory/'ai_decisions'/f'{slot}.json'
     record = json.loads(path.read_bytes())
-    record.update(status=status, model=config['ai']['model'],
+    record.update(model=config['ai']['model'],
                   prompt_sha256=hashlib.sha256(PROMPT.encode()).hexdigest())
     record['context'].update(symbol='SPY', feed=config['feed'], capital_limit=config['capital'])
-    if status != 'completed':
-        del record['received_at'], record['proposal']
-        ledger = directory/'ai_subscription_usage.json'
-        attempts = json.loads(ledger.read_bytes())
-        attempts['2026-11-05'][slot] = {'status': status}
-        write(ledger, attempts)
-        (directory/'events.jsonl').write_text('')
     write(path, record)
     return path, record
 
@@ -524,3 +526,31 @@ def test_cli_rechecks_full_proposal_on_every_poll(tmp_path, field, value):
     assert report['proposal_events'] == 3 and report['repeated_proposal_events'] == 2
     assert 'private-' not in result.stdout
     assert journal.read_bytes() == before
+
+
+@pytest.mark.parametrize('status,extra', [
+    ('failed', {'proposal': {'action': 'HOLD', 'confidence': .8,
+                             'rationale': 'private-rationale', 'news_ids': []}}),
+    ('failed', {'received_at': None}),
+    ('pending', {'proposal': None}),
+    ('pending', {'received_at': '2026-11-05T15:59:04Z'}),
+    ('pending', {'error': 'private-error'}),
+    ('pending', {'error_type': None}),
+    ('completed', {'error': ''}),
+    ('completed', {'error_type': 'private-class'}),
+    ('pending', {'proposal': {}, 'received_at': None, 'error': 'private-error', 'error_type': None}),
+])
+def test_cli_flags_conflicting_outcomes_without_dropping_attempts(tmp_path, status, extra):
+    path, record = provenance_fixture(tmp_path, status)
+    write(path, {**record, **extra})
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and not result.stderr
+    assert 'private-' not in result.stdout and path.stem not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == {'decision_status_payload_mismatch': 1}
+    assert report['unique_records'] == 1 and report['decision_statuses'] == {status: 1}
+    assert sum(report['subscription_attempts']['2026-11-05'].values()) == 2
+    assert report['completed_actions'] == ({'HOLD': 1} if status == 'completed' else {})
+    assert report['proposal_events'] == (3 if status == 'completed' else 0)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
