@@ -28,8 +28,10 @@ def receipt(folder, roster, key, body=b'Synthetic release, not a real BLS page',
     attempt = next(a for a in plan['attempts'] if a['attempt_id']==key)
     unit = next(u for u in roster['units'] if f'{u["family"]}_{u["reference_month"]}'==attempt['unit_id'])
     sha = hashlib.sha256(body).hexdigest()
-    (folder/'bodies').mkdir(exist_ok=True);(folder/'bodies'/f'{sha}.bin').write_bytes(body)
-    started = timestamp(attempt['scheduled_at']); completed=started+timedelta(seconds=delay)
+    (folder/'bodies').mkdir(exist_ok=True)
+    (folder/'bodies'/f'{sha}.bin').write_bytes(body)
+    started = timestamp(attempt['scheduled_at'])
+    completed=started+timedelta(seconds=delay)
     return {'attempt_id':key, 'started_at':started.isoformat(), 'completed_at':completed.isoformat(),
             'monotonic_seconds':delay, 'outcome':'response', 'http_status':200,
             'received_url':attempt['url'], 'body_size':len(body), 'body_sha256':sha,
@@ -103,14 +105,39 @@ def test_cli_distinguishes_restrictions_from_transport_and_unknown_slots(tmp_pat
                    for v in r['availability_by_deadline_seconds'].values())
 
 
+@pytest.mark.parametrize('wall,monotonic,expected', [
+    (10, 9, 'valid_matching'),
+    (9, 10, 'valid_matching'),
+    (10.000001, 10, 'timing_unverified'),
+    (10, 10.000001, 'timing_unverified'),
+])
+def test_cli_both_clocks_must_fit_request_timeout(tmp_path, wall, monotonic, expected):
+    roster, receipts = fixture(tmp_path)
+    record = receipt(tmp_path, roster, 'cpi_2026-01:archive:0', delay=wall)
+    record['monotonic_seconds'] = monotonic
+    receipts['records'] = [record]
+    result = cli(tmp_path, roster, receipts)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    archive = report['routes']['archive']
+    assert archive['outcomes'] == {expected: 1, 'missing': 63}
+    available = int(expected == 'valid_matching')
+    assert all(row == {'available': available, 'denominator': 8}
+               for row in archive['availability_by_deadline_seconds'].values())
+    unit = next(row for row in report['units'] if row['unit_id'] == 'cpi_2026-01')
+    assert unit['archive']['first_matching_delay_seconds'] == (wall if available else None)
+
+
 def test_cli_uses_completion_deadlines_and_preserves_changes_and_clusters(tmp_path):
     roster, receipts=fixture(tmp_path)
     receipts['records']=[receipt(tmp_path,roster,'cpi_2026-01:archive:60'),
                          receipt(tmp_path,roster,'cpi_2026-01:archive:300',body=b'changed synthetic document'),
                          receipt(tmp_path,roster,'cpi_2026-01:rolling:0')]
     receipts['schedule_changes']=[{'unit_id':'cpi_2026-01','observed_at':'2026-02-01T00:00:00Z','kind':'rescheduled'}]
-    result=cli(tmp_path,roster,receipts);assert result.returncode==0,result.stderr
-    report=json.loads(result.stdout); archive=report['routes']['archive']
+    result=cli(tmp_path,roster,receipts)
+    assert result.returncode==0,result.stderr
+    report=json.loads(result.stdout)
+    archive=report['routes']['archive']
     assert archive['availability_by_deadline_seconds']['60']=={'available':0,'denominator':8}
     assert archive['availability_by_deadline_seconds']['300']=={'available':1,'denominator':8}
     row=next(u for u in report['units'] if u['unit_id']=='cpi_2026-01')
@@ -133,19 +160,29 @@ def test_cli_exclusions_never_become_available(tmp_path,case,expected):
     roster, receipts=fixture(tmp_path)
     key='cpi_2026-01:archive:-60' if case=='premature' else 'cpi_2026-01:archive:0'
     record=receipt(tmp_path,roster,key)
-    if case=='old_edition':record['identity_review']['reference_month']='2025-12'
-    elif case=='unreviewed':record['identity_review']=None
-    elif case=='clock_jump':record['monotonic_seconds']=5
-    elif case=='timeout_duration':record=receipt(tmp_path,roster,key,delay=11)
+    if case=='old_edition':
+        record['identity_review']['reference_month']='2025-12'
+    elif case=='unreviewed':
+        record['identity_review']=None
+    elif case=='clock_jump':
+        record['monotonic_seconds']=5
+    elif case=='timeout_duration':
+        record=receipt(tmp_path,roster,key,delay=11)
     elif case in ('early','late'):
         shift=-1 if case=='early' else 11
-        for k in ('started_at','completed_at'):record[k]=(timestamp(record[k])+timedelta(seconds=shift)).isoformat()
-    elif case=='redirect':record['http_status']=302
-    elif case=='rate_limit':record['http_status']=429
-    elif case=='timeout':record.update(outcome='timeout',http_status=None,received_url=None,body_size=0,body_sha256=None,identity_review=None)
-    elif case=='changed_url':record['received_url']='https://example.invalid/PRIVATE_TEXT'
+        for k in ('started_at','completed_at'):
+            record[k]=(timestamp(record[k])+timedelta(seconds=shift)).isoformat()
+    elif case=='redirect':
+        record['http_status']=302
+    elif case=='rate_limit':
+        record['http_status']=429
+    elif case=='timeout':
+        record.update(outcome='timeout',http_status=None,received_url=None,body_size=0,body_sha256=None,identity_review=None)
+    elif case=='changed_url':
+        record['received_url']='https://example.invalid/PRIVATE_TEXT'
     receipts['records']=[record]
-    result=cli(tmp_path,roster,receipts);assert result.returncode==0,result.stderr
+    result=cli(tmp_path,roster,receipts)
+    assert result.returncode==0,result.stderr
     report=json.loads(result.stdout)
     assert report['routes']['archive']['outcomes']=={expected:1,'missing':63}
     assert report['routes']['archive']['availability_by_deadline_seconds']['172800']['available']==0
@@ -154,18 +191,29 @@ def test_cli_exclusions_never_become_available(tmp_path,case,expected):
 
 @pytest.mark.parametrize('case', ['duplicate','body_change','unbound_roster','future_receipt','bad_review','incomplete_window','duplicate_change','manifest_race','nonfinite','missing_body'])
 def test_cli_invalid_evidence_is_sanitized(tmp_path,case):
-    roster,receipts=fixture(tmp_path);r=receipt(tmp_path,roster,'cpi_2026-01:archive:0');receipts['records']=[r]
+    roster,receipts=fixture(tmp_path)
+    r=receipt(tmp_path,roster,'cpi_2026-01:archive:0')
+    receipts['records']=[r]
     cutoff=AS_OF
-    if case=='duplicate':receipts['records'].append(deepcopy(r))
-    elif case=='body_change':(tmp_path/'bodies'/f'{r["body_sha256"]}.bin').write_bytes(b'PRIVATE_TEXT')
-    elif case=='unbound_roster':receipts['roster_sha256']='f'*64
-    elif case=='future_receipt':r['completed_at']='2027-01-01T00:00:00Z'
-    elif case=='bad_review':r['identity_review']['reviewed_at']=r['started_at']
-    elif case=='incomplete_window':cutoff='2026-03-14T12:30:19Z'
+    if case=='duplicate':
+        receipts['records'].append(deepcopy(r))
+    elif case=='body_change':
+        (tmp_path/'bodies'/f'{r["body_sha256"]}.bin').write_bytes(b'PRIVATE_TEXT')
+    elif case=='unbound_roster':
+        receipts['roster_sha256']='f'*64
+    elif case=='future_receipt':
+        r['completed_at']='2027-01-01T00:00:00Z'
+    elif case=='bad_review':
+        r['identity_review']['reviewed_at']=r['started_at']
+    elif case=='incomplete_window':
+        cutoff='2026-03-14T12:30:19Z'
     elif case=='duplicate_change':
-        c={'unit_id':'cpi_2026-01','observed_at':'2026-02-01T00:00:00Z','kind':'cancelled'};receipts['schedule_changes']=[c,c]
-    elif case=='nonfinite':r['monotonic_seconds']=float('inf')
-    elif case=='missing_body':(tmp_path/'bodies'/f'{r["body_sha256"]}.bin').unlink()
+        c={'unit_id':'cpi_2026-01','observed_at':'2026-02-01T00:00:00Z','kind':'cancelled'}
+        receipts['schedule_changes']=[c,c]
+    elif case=='nonfinite':
+        r['monotonic_seconds']=float('inf')
+    elif case=='missing_body':
+        (tmp_path/'bodies'/f'{r["body_sha256"]}.bin').unlink()
     result=cli(tmp_path,roster,receipts,cutoff,mutation=case=='manifest_race')
     assert result.returncode==2 and not result.stderr
     assert json.loads(result.stdout)=={'status':'review_required','issues':['invalid_release_availability_evidence']}
@@ -174,14 +222,17 @@ def test_cli_invalid_evidence_is_sanitized(tmp_path,case):
 
 def test_body_change_during_audit_is_rejected_and_sources_not_repaired(tmp_path,monkeypatch):
     import cash_cow.packet_research.release_availability as module
-    roster,receipts=fixture(tmp_path);r=receipt(tmp_path,roster,'cpi_2026-01:archive:0');receipts['records']=[r]
+    roster,receipts=fixture(tmp_path)
+    r=receipt(tmp_path,roster,'cpi_2026-01:archive:0')
+    receipts['records']=[r]
     original=module.body_digest
     def change_after_first_read(path):
         result=original(path)
         path.write_bytes(b'changed source')
         return result
     monkeypatch.setattr(module,'body_digest',change_after_first_read)
-    with pytest.raises(ValueError):evaluate(roster,receipts,tmp_path,AS_OF)
+    with pytest.raises(ValueError):
+        evaluate(roster,receipts,tmp_path,AS_OF)
 
 
 def test_cli_same_body_cannot_claim_two_release_identities(tmp_path):
@@ -198,7 +249,8 @@ def test_cli_return_to_old_body_counts_second_observed_change(tmp_path):
     receipts['records']=[receipt(tmp_path,roster,'cpi_2026-01:archive:0',body=b'A'),
                         receipt(tmp_path,roster,'cpi_2026-01:archive:60',body=b'B'),
                         receipt(tmp_path,roster,'cpi_2026-01:archive:300',body=b'A')]
-    result=cli(tmp_path,roster,receipts);assert result.returncode==0,result.stderr
+    result=cli(tmp_path,roster,receipts)
+    assert result.returncode==0,result.stderr
     row=next(u for u in json.loads(result.stdout)['units'] if u['unit_id']=='cpi_2026-01')
     assert row['archive']['candidate_body_changes']==2
     assert row['archive']['distinct_matching_bodies']==2

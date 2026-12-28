@@ -100,7 +100,8 @@ def evaluate(roster, receipts, directory, as_of):
         start_delay = (started-timestamp(attempt['scheduled_at'])).total_seconds()
         if not 0 <= start_delay <= 10:
             reason = 'missed_slot_started_early_or_late'
-        elif wall < 0 or abs(wall-duration) > 1 or duration > 10:
+        # Clock agreement cannot extend the request timeout on either clock.
+        elif not 0 <= wall <= 10 or duration > 10 or abs(wall-duration) > 1:
             reason = 'timing_unverified'
         elif outcome != 'response':
             reason = outcome
