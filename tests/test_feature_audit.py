@@ -31,10 +31,11 @@ def setup(root):
     decision = next((d / "ai_decisions").iterdir())
     record = json.loads(decision.read_bytes())
     features = signal(bars, start, at)
-    record["context"].update(features=features, feed="iex")
+    record["context"].update(features=features, feed="iex", sleeve_nav=1998)
     save(decision, record)
     events = d / "events.jsonl"
-    obs = {"kind": "observation", "signal": features, "qty": 0, "at": at.isoformat()}
+    obs = {"kind": "observation", "signal": features, "qty": 0, "at": at.isoformat(),
+           "nav": 2000, "stress_nav": 1998}
     events.write_text(json.dumps(obs) + "\n" + events.read_text())
     return snap, decision, events
 
@@ -240,3 +241,32 @@ def test_comparison_counts_repeated_flags_and_excludes_nonflat_or_unfinished_rec
     assert counts["completed_flat"] == counts["breakout_only"] == 3
     assert counts["breakouts_within_spread"] == counts["within_spread"] == 0
     assert counts["unfinished"] == counts["already_in_position"] == 1
+
+
+@pytest.mark.parametrize("case", ["quantity", "warmup", "stress", "raw_nav", "missing", "bool", "later"])
+def test_replay_uses_latest_observation_and_stressed_nav(tmp_path, monkeypatch, capsys, case):
+    _, packet, events = setup_comparison(tmp_path)
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    record = json.loads(packet.read_bytes())
+    latest = {**rows[0], "at": record["context"]["as_of"]}
+    if case == "quantity":
+        latest["qty"] = 1
+    elif case == "warmup":
+        latest["signal"] = {"ready": False}
+    elif case == "stress":
+        latest["stress_nav"] -= 1
+    elif case == "raw_nav":
+        record["context"]["sleeve_nav"] = latest["nav"]
+    elif case == "missing":
+        del latest["stress_nav"]
+    elif case == "bool":
+        latest["stress_nav"], record["context"]["sleeve_nav"] = 1, True
+    else:
+        latest.update(qty=1, at="2026-11-05T15:59:00.000001Z")
+    save(packet, record)
+    rows.insert(1, latest)
+    events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = run(tmp_path, monkeypatch, capsys, 0 if case == "later" else 2, compare=True)
+    assert ("entry_comparison" in result) == (case == "later")
+    assert result["journal_matches"] == int(case == "later")
+    assert result["snapshot_matches"] == 1

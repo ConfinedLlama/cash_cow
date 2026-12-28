@@ -4,6 +4,7 @@ Local diagnostics only. No retrieval, repair, proposal generation or orders.
 """
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
@@ -143,7 +144,7 @@ def audit(root, calendar, now, *, compare=False):
                 raise ValueError("ambiguous_snapshot")
             snapshots[key] = (at, features)
 
-    journal = defaultdict(list)
+    journal = []
     previous = None
     for line in verified_bytes(directory / "events.jsonl", before).splitlines():
         event = decode_object(line)
@@ -151,11 +152,11 @@ def audit(root, calendar, now, *, compare=False):
         if at > now or (previous is not None and at < previous):
             raise ValueError("invalid_journal_clock")
         previous = at
-        if event["kind"] == "observation" and event["signal"].get("ready") is True:
+        if event["kind"] == "observation":
             qty = event["qty"]
             if type(qty) not in (float, int) or qty < 0:
                 raise ValueError("invalid_quantity")
-            journal[timestamp(event["signal"]["bar"]), qty].append((at, event["signal"]))
+            journal.append((at, event))
 
     issues = Counter()
     linked = set()
@@ -180,14 +181,21 @@ def audit(root, calendar, now, *, compare=False):
             replay_ok = same(snapshots[key][1], expected)
             if not replay_ok:
                 issues["snapshot_feature_difference"] += 1
-        history = journal[key, context["position_qty"]]
-        latest = next((row for row in reversed(history) if row[0] <= at), None)
-        if latest is None:
+        # The runner journals the observation before requesting a proposal.
+        # Never skip a newer, contradictory observation to find a match.
+        end = bisect_right(journal, at, key=lambda row: row[0])
+        latest = journal[end - 1][1] if end else None
+        if latest is None or latest["qty"] != context["position_qty"]:
             issues["no_prior_observation"] += 1
+        elif not same(latest["signal"], expected):
+            issues["journal_feature_difference"] += 1
         else:
-            observation_ok = same(latest[1], expected)
+            # The advisor receives stress_nav, which includes modeled costs.
+            nav, stress = context.get("sleeve_nav"), latest.get("stress_nav")
+            observation_ok = (all(type(v) in (int, float) and math.isfinite(v) for v in (nav, stress))
+                              and nav == stress)
             if not observation_ok:
-                issues["journal_feature_difference"] += 1
+                issues["journal_nav_difference"] += 1
         snapshot_matches += replay_ok
         journal_matches += observation_ok
         both += replay_ok and observation_ok
@@ -211,7 +219,7 @@ def audit(root, calendar, now, *, compare=False):
         "decision_manifest_sha256": decisions["manifest_sha256"],
         "calendar_sha256": before[calendar],
         "config_sha256": before[root / "configs/paper_ai_v1.json"],
-        "limits": "First saved bars and latest same-bar, same-quantity observation through the packet time. "
+        "limits": "First saved bars and latest observation through packet time, including quantity and stressed NAV. "
                   "Sequential checks do not prove receipt time, continuous coverage or independent feed accuracy.",
     }
 
