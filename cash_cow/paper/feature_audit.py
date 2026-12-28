@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from cash_cow.evidence_json import decode_object
@@ -66,6 +67,45 @@ def same(left, right):
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
+def breakout_gates(records):
+    """Diagnose the two baseline thresholds on completed flat packets only."""
+    cells = Counter(both=0, range_only=0, vwap_only=0, neither=0)
+    distances = {"opening_high": [], "vwap": []}
+    for record in records:
+        context = record["context"]
+        if record["status"] != "completed" or context["position_qty"] != 0:
+            continue
+        features = context["features"]
+        close = features["close"]
+        high, vwap = features["range_high"], features["vwap_proxy"]
+        if not all(type(x) in (float, int) and 0 < x < math.inf for x in (close, high, vwap)):
+            raise ValueError("invalid_breakout_input")
+        above_high, above_vwap = close > high, close > vwap
+        if features["enter"] is not (above_high and above_vwap):
+            raise ValueError("contradictory_breakout")
+        if above_high:
+            cells["both" if above_vwap else "range_only"] += 1
+        else:
+            cells["vwap_only" if above_vwap else "neither"] += 1
+        for name, level in (("opening_high", high), ("vwap", vwap)):
+            bps = (close - level) / level * 10000
+            if not math.isfinite(bps) or (bps == 0 and close != level):
+                raise ValueError("unrepresentable_distance")
+            distances[name].append(bps)
+
+    result = {"packets": sum(cells.values()), "strictly_above": dict(cells)}
+    for name, values in distances.items():
+        center = median(values) if values else None
+        if center is not None and not math.isfinite(center):
+            raise ValueError("unrepresentable_median")
+        result[name] = {
+            "at_threshold": values.count(0),
+            "median_signed_bps": center,
+            "smallest_positive_shortfall_bps": min((-d for d in values if d < 0), default=None),
+        }
+    return result
+
+
 def compare_entries(records, config):
     """Compare recorded inputs, once per saved decision, before any execution checks."""
     confidence = config["ai"]["minimum_entry_confidence"]
@@ -105,6 +145,7 @@ def compare_entries(records, config):
     dates = sum(row["both"] + row["breakout_only"] > 0 for row in by_day.values())
     return {
         "totals": totals,
+        "baseline_gates": breakout_gates(records),
         "by_session": {day: {k: row[k] for k in keys} for day, row in sorted(by_day.items())},
         "dates_with_breakouts": dates,
         "additional_same_day_breakouts": totals["both"] + totals["breakout_only"] - dates,

@@ -188,6 +188,12 @@ def test_cli_compares_once_per_flat_packet(tmp_path, monkeypatch, capsys, breako
     save(packet, record)
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = run(tmp_path, monkeypatch, capsys, 0, compare=True)["entry_comparison"]
+    gates = result["baseline_gates"]
+    assert gates["packets"] == gates["strictly_above"]["both" if breakout else "neither"] == 1
+    assert gates["vwap"]["at_threshold"] == int(not breakout)
+    assert gates["opening_high"]["median_signed_bps"] == pytest.approx((2 if breakout else -1) * 10000 / 6)
+    assert gates["opening_high"]["smallest_positive_shortfall_bps"] == (
+        None if breakout else pytest.approx(10000 / 6))
     counts = result["totals"]
     assert counts == result["by_session"]["2026-11-05"]
     assert counts[cell] == counts["completed_flat"] == counts["within_spread"] == 1
@@ -229,7 +235,8 @@ def test_comparison_counts_repeated_flags_and_excludes_nonflat_or_unfinished_rec
     from cash_cow.paper.feature_audit import compare_entries
 
     def packet(day, qty=0, status="completed"):
-        return {"context": {"session_date": day, "position_qty": qty, "features": {"enter": True},
+        return {"context": {"session_date": day, "position_qty": qty, "features": {"enter": True, "close": 5,
+                                                               "range_high": 4, "vwap_proxy": 4},
                             "quote": {"bp": 100, "ap": 101}},
                 "proposal": {"action": "HOLD", "confidence": 1}, "status": status}
 
@@ -270,3 +277,23 @@ def test_replay_uses_latest_observation_and_stressed_nav(tmp_path, monkeypatch, 
     assert ("entry_comparison" in result) == (case == "later")
     assert result["journal_matches"] == int(case == "later")
     assert result["snapshot_matches"] == 1
+
+
+def test_gate_distances_keep_ties_and_missing_samples_distinct():
+    from cash_cow.paper.feature_audit import breakout_gates
+
+    def row(high, vwap, qty=0, status="completed"):
+        return {"status": status, "context": {"position_qty": qty, "features": {
+            "range_high": high, "vwap_proxy": vwap, "close": 100, "enter": False}}}
+
+    skipped = [row(101, 102, qty=1), row(102, 103, status="failed")]
+    empty = breakout_gates(skipped)
+    assert empty["packets"] == 0 and empty["vwap"]["median_signed_bps"] is None
+    result = breakout_gates(skipped + [row(101, 99), row(99, 101), row(103, 100), row(100, 100)])
+    assert result["strictly_above"] == {"both": 0, "range_only": 1, "vwap_only": 1, "neither": 2}
+    assert result["opening_high"]["smallest_positive_shortfall_bps"] == pytest.approx(10000 / 101)
+    assert result["opening_high"]["median_signed_bps"] == pytest.approx(-5000 / 101)
+    assert result["vwap"]["median_signed_bps"] == 0 and result["vwap"]["at_threshold"] == 2
+    for invalid in (row(99, 99), row(0, 1), row(True, 100), row(1e-310, 101)):
+        with pytest.raises(ValueError):
+            breakout_gates([invalid])
