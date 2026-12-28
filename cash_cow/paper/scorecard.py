@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -24,21 +25,34 @@ START, END = date(2026, 11, 4), date(2026, 12, 2)
 SOURCE = 'Alpaca GET /v2/stocks/bars; SPY; 1Min; iex; raw'
 
 
+def _reported_amount(amount):
+    """An out-of-range measurement cannot stand in for zero or missing evidence."""
+    try:
+        value = float(amount)
+    except OverflowError:
+        raise ValueError('Unrepresentable execution aggregate') from None
+    if not math.isfinite(value) or (value == 0 and amount):
+        raise ValueError('Unrepresentable execution aggregate')
+    return value
+
+
 def execution_counts(state, capital=2000, max_quote_age_seconds=60):
     """Count cumulative order fills once, never count repeated polling as fills."""
-    capital, max_quote_age_seconds = finite(capital), finite(max_quote_age_seconds)
-    if capital <= 0 or max_quote_age_seconds <= 0:
+    max_quote_age_seconds = finite(max_quote_age_seconds)
+    if finite(capital) <= 0 or max_quote_age_seconds <= 0:
         raise ValueError('Invalid execution measurement configuration')
+    capital = Fraction(Decimal(str(capital)))
     orders = state['orders']
     if not isinstance(orders, dict):
         raise ValueError('Malformed order ledger')
     result = {'durable_intents': len(orders), 'broker_responses': 0,
               'orders_with_fills': 0, 'filled_buy_orders': 0, 'filled_sell_orders': 0,
-              'filled_buy_quantity': 0.0, 'filled_sell_quantity': 0.0,
-              'filled_notional_usd': 0.0, 'modeled_fill_cost_usd': 0.0,
               'orders_with_usable_reference_quote': 0,
               'orders_without_usable_reference_quote': 0}
-    shortfall, reference_notional = 0.0, 0.0
+    # checked_orders validates the decimal terms. Preserve them through signed
+    # cancellation and ratios so an input rounded to float cannot erase a fill.
+    quantities = {'buy': Fraction(), 'sell': Fraction()}
+    notional = cost = shortfall = reference_notional = Fraction()
     for order, issues in checked_orders(orders, allow_legacy_terms=True):
         if issues:
             raise ValueError('Unverifiable execution terms')
@@ -46,23 +60,25 @@ def execution_counts(state, capital=2000, max_quote_age_seconds=60):
         if broker is None:
             continue  # Intent persisted before POST is not an acknowledged order.
         side = order['payload']['side']
-        filled = finite(broker['filled_qty'])
+        filled = Fraction(Decimal(str(broker['filled_qty'])))
         result['broker_responses'] += 1
         if filled:
-            price = finite(broker['filled_avg_price'])
+            price = Fraction(Decimal(str(broker['filled_avg_price'])))
             result['orders_with_fills'] += 1
             result[f'filled_{side}_orders'] += 1
-            result[f'filled_{side}_quantity'] += filled
-            result['filled_notional_usd'] += filled * price
-            result['modeled_fill_cost_usd'] += max(.40, .0035*filled) + .0002*filled*price
+            quantities[side] += filled
+            notional += filled * price
+            cost += max(Fraction('.40'), Fraction('.0035') * filled) + Fraction('.0002') * filled * price
             # Report only against an actual saved, fresh submission quote.
             # Cumulative average fills count once, including canceled partials.
             try:
                 quote = order['reference_quote']
-                bid, ask = finite(quote['bp']), finite(quote['ap'])
+                if not 0 < finite(quote['bp']) <= finite(quote['ap']):
+                    raise ValueError('Invalid reference quote')
+                bid, ask = (Fraction(Decimal(str(quote[key]))) for key in ('bp', 'ap'))
                 instant, tail_ns = provider_timestamp(quote['t'])
                 age = (timestamp(order['created_at']) - instant).total_seconds() - tail_ns / 1e9
-                if not 0 < bid <= ask or not -5 <= age <= max_quote_age_seconds:
+                if bid > ask or not -5 <= age <= max_quote_age_seconds:
                     raise ValueError('Invalid reference quote')
                 reference_price = ask if side == 'buy' else bid
             except (KeyError, ValueError, TypeError, AttributeError):
@@ -71,10 +87,19 @@ def execution_counts(state, capital=2000, max_quote_age_seconds=60):
                 result['orders_with_usable_reference_quote'] += 1
                 shortfall += filled * (price-reference_price) * (1 if side == 'buy' else -1)
                 reference_notional += filled * reference_price
-    if not all(math.isfinite(v) for v in (shortfall, reference_notional, result['filled_notional_usd'], result['modeled_fill_cost_usd'])):
-        raise ValueError('Nonfinite execution aggregate')
-    result['gross_turnover_fraction_of_initial_capital'] = result['filled_notional_usd']/capital
-    result['signed_quote_shortfall_bps'] = shortfall/reference_notional*10000 if reference_notional else None
+    # Require representable totals even when their ratio alone would fit.
+    _reported_amount(shortfall)
+    _reported_amount(reference_notional)
+    result.update(
+        filled_buy_quantity=_reported_amount(quantities['buy']),
+        filled_sell_quantity=_reported_amount(quantities['sell']),
+        filled_notional_usd=_reported_amount(notional),
+        modeled_fill_cost_usd=_reported_amount(cost),
+        gross_turnover_fraction_of_initial_capital=_reported_amount(notional / capital),
+        signed_quote_shortfall_bps=(
+            _reported_amount(10000 * shortfall / reference_notional) if reference_notional else None
+        ),
+    )
     return result
 
 

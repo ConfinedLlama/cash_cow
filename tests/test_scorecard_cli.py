@@ -368,6 +368,67 @@ def test_cli_refuses_contradictory_order_evidence(tmp_path, change):
     assert 'Traceback' not in result.stderr
 
 
+@pytest.mark.parametrize('case', [
+    'shortfall_overflow', 'turnover_overflow', 'quantity_overflow',
+    'notional_underflow', 'reference_underflow', 'turnover_underflow', 'shortfall_underflow',
+])
+def test_unrepresentable_execution_aggregates_fail_before_rendering(tmp_path, case):
+    from cash_cow.paper.scorecard import execution_counts
+
+    orders = order_fixture(tmp_path)
+    del orders['entry']
+    sell = orders['exit']
+    capital = 2000
+    if case == 'shortfall_overflow':
+        sell['reference_quote'].update(bp=1e-310, ap=1e-310)
+    elif case == 'turnover_overflow':
+        capital = 1e-310
+        path = tmp_path / 'configs/paper_ai_v1.json'
+        config = json.loads(path.read_bytes())
+        path.write_text(json.dumps(dict(config, capital=capital)))
+    elif case == 'quantity_overflow':
+        orders['second'] = json.loads(json.dumps(sell))
+        for cid, order in orders.items():
+            for row in ('payload', 'broker'):
+                order[row].update(client_order_id=cid, qty='1e308')
+            order['broker'].update(id='private-marker-' + cid, filled_qty='1e308',
+                                   filled_avg_price='1e-308', status='filled')
+            order['reference_quote'].update(bp=1e-308, ap=1e-308)
+    elif case == 'notional_underflow':
+        sell['broker'].update(filled_qty='1e-200', filled_avg_price='1e-200')
+    elif case == 'reference_underflow':
+        sell['broker']['filled_qty'] = '1e-200'
+        sell['reference_quote'].update(bp=1e-200, ap=1e-200)
+    elif case == 'turnover_underflow':
+        sell['broker'].update(filled_qty='1e-200', filled_avg_price='1e-123')
+    elif case == 'shortfall_underflow':
+        sell['broker']['filled_avg_price'] = '99.' + '9' * 340
+
+    result = score_orders(tmp_path, orders)
+    assert result.returncode == 2 and not result.stdout
+    assert 'Scorecard evidence changed or is unverifiable' in result.stderr
+    assert 'Traceback' not in result.stderr
+    with pytest.raises(ValueError, match='Unrepresentable execution aggregate'):
+        execution_counts({'orders': orders}, capital)
+
+
+@pytest.mark.parametrize('price,expected', [
+    ('99', 100.0),
+    ('100', 0.0),
+    ('101', -100.0),
+    ('99.999999999999999999', 1e-16),
+])
+def test_cli_reports_signed_shortfall_before_rounding_order_terms(tmp_path, price, expected):
+    orders = order_fixture(tmp_path)
+    del orders['entry']
+    orders['exit']['broker']['filled_avg_price'] = price
+    result = score_orders(tmp_path, orders)
+    assert result.returncode == 0, result.stderr
+    counts = json.loads(result.stdout)['executions']
+    assert counts['signed_quote_shortfall_bps'] == expected
+    assert counts['gross_turnover_fraction_of_initial_capital'] == float(price) / 2000
+
+
 @pytest.mark.parametrize('case', ['minimal', 'opaque_ids', 'expired', 'rejected', 'partial', 'pending'])
 def test_cli_preserves_legacy_and_valid_cumulative_executions(tmp_path, case):
     orders = order_fixture(tmp_path, minimal=case == 'minimal')
