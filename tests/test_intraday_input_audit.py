@@ -345,3 +345,50 @@ def test_cli_exposes_unscheduled_reference_even_when_scheduled_pairs_match(tmp_p
     assert report['unexpected_daily_sessions'] == []
     assert report['compared_daily_sessions'] == 2
     assert report['missing_reference_closes'] == report['requested_sessions'] - 2
+
+
+def test_closed_date_minutes_require_review_even_with_a_complete_grid():
+    minutes, daily, reference = inputs()
+    # UTC inputs straddle the 09:30 inclusive and 16:00 exclusive NY boundaries.
+    extra = pd.DatetimeIndex(['2022-11-24 14:29', '2022-11-24 14:30', '2022-11-24 20:59',
+                              '2022-11-24 21:00', '2022-11-26 17:00'], tz='UTC')
+    observed = minutes.tz_convert('UTC').union(extra)
+    result = diagnose(observed, daily, reference, '2022-11-23', '2022-11-27')
+    assert result['status'] == 'review_required'
+    assert result['issues'] == ['daytime_minutes_on_closed_dates']
+    assert result['daytime_minutes_on_closed_dates'] == 3
+    assert result['daytime_minutes_by_closed_date'] == {'2022-11-24': 2, '2022-11-26': 1}
+    assert result['expected_regular_minutes'] == 600
+    assert result['missing_regular_minutes'] == 0
+    assert result['compared_daily_sessions'] == 2
+
+
+def test_extended_hours_and_outside_rows_stay_separate_from_closed_dates():
+    minutes, daily, reference = inputs()
+    extra = pd.DatetimeIndex(['2022-11-23 07:59', '2022-11-23 16:00',
+                              '2022-11-25 13:00', '2022-11-25 15:59'], tz=minutes.tz)
+    observed = minutes.union(extra)
+    result = diagnose(observed, daily, reference, '2022-11-23', '2022-11-26')
+    assert result['issues'] == []
+    outside = pd.DatetimeIndex(['2022-11-26 12:00'], tz=minutes.tz)
+    result = diagnose(observed.union(outside), daily, reference, '2022-11-23', '2022-11-26')
+    assert result['issues'] == ['minute_rows_outside_local_date_interval']
+    assert result['daytime_minutes_on_closed_dates'] == 0
+    assert result['daytime_minutes_by_closed_date'] == {}
+
+
+def test_cli_reports_digest_matched_holiday_minutes_alongside_gaps(tmp_path):
+    minute, _ = write_cache(tmp_path)
+    frame = pd.read_csv(minute)
+    frame.loc[len(frame), 'timestamp'] = '2022-11-24 12:00:00-05:00'
+    frame.sort_values('timestamp').to_csv(minute, index=False, compression='gzip')
+    manifest = minute.with_suffix('.manifest.json')
+    data = json.loads(manifest.read_bytes())
+    data.update(sha256=sha256(minute), rows=len(frame))
+    manifest.write_text(json.dumps(data))
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    report = json.loads(result.stdout)
+    assert 'daytime_minutes_on_closed_dates' in report['issues']
+    assert report['daytime_minutes_by_closed_date'] == {'2022-11-24': 1}
+    assert report['missing_regular_minutes'] == report['expected_regular_minutes'] - 600

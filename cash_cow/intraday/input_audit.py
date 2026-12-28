@@ -128,8 +128,17 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
     discrepancy = difference_bps(reference_close.loc[paired], daily_close.loc[paired])
     bad = discrepancy[discrepancy.abs() > 10]
     outside = ((minute_index < start.tz_localize(NY)) | (minute_index >= end.tz_localize(NY)))
+    # A complete regular grid can still contain spurious holiday or weekend bars.
+    # Check the usual New York daytime window only. Retain extended-hours data,
+    # including afternoon bars on scheduled early-close dates.
+    local = minute_index[~outside].tz_localize(None)
+    daytime = local.indexer_between_time('09:30', '16:00', include_end=False)
+    daytime_dates = local[daytime].normalize()
+    closed = daytime_dates[~daytime_dates.isin(schedule.index)]
+    closed_counts = closed.value_counts().sort_index()
     issues = []
     for condition, label in ((len(missing), 'missing_regular_minutes'),
+                             (len(closed), 'daytime_minutes_on_closed_dates'),
                              (len(missing_daily), 'missing_daily_sessions'),
                              (len(extra_daily), 'unexpected_daily_sessions'),
                              (len(missing_reference), 'missing_reference_closes'),
@@ -146,6 +155,8 @@ def diagnose(minute_index, daily_close, reference_close, start, end):
         'missing_regular_minutes': len(missing),
         'missing_minutes_by_session': {str(k): int(v) for k, v in gap_counts.items()},
         'missing_intervals': missing_intervals(missing),
+        'daytime_minutes_on_closed_dates': len(closed),
+        'daytime_minutes_by_closed_date': {str(k.date()): int(v) for k, v in closed_counts.items()},
         'minute_rows_outside_local_date_interval': int(outside.sum()),
         'missing_daily_sessions': [str(d.date()) for d in missing_daily],
         'unexpected_daily_sessions': [str(d.date()) for d in extra_daily],
