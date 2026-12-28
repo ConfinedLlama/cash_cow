@@ -220,3 +220,40 @@ def test_recent_poll_can_still_report_gaps_and_truncation_independently(tmp_path
     assert report['packets'] == report['counts']['matched_items'] == 5
     assert report['counts']['packets_flagging_coverage_gaps'] == 2
     assert report['counts']['packets_flagging_truncation'] == 3
+
+
+def test_selection_compares_visible_article_sets_without_counting_revisions_twice(tmp_path):
+    # Ten eligible identities, one replaced revision, a late correction and two ineligible articles.
+    pool = [story(tmp_path, 1000000+i, minutes=5, age=240) for i in range(10)]
+    latest = story(tmp_path, 1000000, minutes=2, age=240, text='private update')
+    story(tmp_path, 1000000, minutes=-1, age=240, text='private late revision')
+    story(tmp_path, 2000000, minutes=-1)
+    story(tmp_path, 3000000, minutes=5, age=241)
+    packet(tmp_path, [latest, *pool[1:8]])
+    path = tmp_path/'ai_decisions'/'fixture.json'
+    other = json.loads(path.read_bytes())
+    other['context']['news_health']['coverage_gap'] = False
+    other['context']['news'] = [latest, *pool[2:9]]
+    path.with_name('other.json').write_text(json.dumps(other))
+    result = cli(tmp_path, 0)
+    totals = result['selection']['all']
+    assert totals == dict(packets=2, packets_over_capacity=2, eligible_pairs=20, selected_pairs=16,
+                          selected_fraction=0.8, distinct_eligible=10, distinct_selected=9,
+                          distinct_never_selected=1)
+    for key in ['gap_flagged', 'no_gap_flag']:
+        assert result['selection'][key]['distinct_never_selected'] == 2
+    assert '1000000' not in json.dumps(result['selection'])
+    packet(tmp_path, pool[:8])
+    assert 'selection' not in cli(tmp_path, 2)
+
+
+@pytest.mark.parametrize('size', [0, 3, 8])
+def test_selection_empty_or_unsaturated_pool(tmp_path, size):
+    story(tmp_path, 999, age=241)
+    packet(tmp_path, [story(tmp_path, i) for i in range(size)])
+    result = cli(tmp_path, 0)['selection']
+    totals = result['all']
+    assert totals['selected_pairs'] == totals['eligible_pairs'] == size
+    assert totals['packets_over_capacity'] == totals['distinct_never_selected'] == 0
+    assert totals['selected_fraction'] == (1 if size else None)
+    assert result['no_gap_flag']['selected_fraction'] is None

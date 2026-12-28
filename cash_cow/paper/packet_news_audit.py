@@ -39,7 +39,34 @@ def revision(path, record, now):
     return published, observed, item
 
 
-def inspect_packet(context, revisions, publications, now, counts, errors, unique):
+class Selection:
+    """Count packet-article pairs separately from the union of eligible IDs."""
+
+    def __init__(self):
+        self.eligible = set()
+        self.selected = set()
+        self.counts = Counter(packets=0, packets_over_capacity=0, eligible_pairs=0, selected_pairs=0)
+
+    def add(self, eligible, selected):
+        self.eligible.update(eligible)
+        self.selected.update(selected)
+        self.counts['packets'] += 1
+        self.counts['packets_over_capacity'] += len(eligible) > 8
+        self.counts['eligible_pairs'] += len(eligible)
+        self.counts['selected_pairs'] += len(selected)
+
+    def summary(self):
+        denominator = self.counts['eligible_pairs']
+        return {
+            **self.counts,
+            'selected_fraction': self.counts['selected_pairs'] / denominator if denominator else None,
+            'distinct_eligible': len(self.eligible),
+            'distinct_selected': len(self.selected),
+            'distinct_never_selected': len(self.eligible - self.selected),
+        }
+
+
+def inspect_packet(context, revisions, publications, now, counts, errors, unique, selection):
     at = timestamp(context['as_of'])
     items = context['news']
     if at > now or not isinstance(items, list):
@@ -103,6 +130,9 @@ def inspect_packet(context, revisions, publications, now, counts, errors, unique
         counts['matched_items'] += 1
         unique.add(key)
 
+    selection['all'].add(latest, ids)
+    selection['gap_flagged' if health['coverage_gap'] else 'no_gap_flag'].add(latest, ids)
+
 
 def audit(directory, now=None):
     directory = Path(directory)
@@ -125,8 +155,9 @@ def audit(directory, now=None):
                      largest_boundary_group=0, ambiguous_revision_items=0,
                      packets_flagging_coverage_gaps=0, packets_flagging_truncation=0)
     errors, unique = Counter(), set()
+    selection = {key: Selection() for key in ('all', 'gap_flagged', 'no_gap_flag')}
     for context in packets:
-        inspect_packet(context, revisions, publications, now, counts, errors, unique)
+        inspect_packet(context, revisions, publications, now, counts, errors, unique, selection)
 
     if list(files(directory)) != list(hashes) or any(
             hashlib.sha256(read(path)).hexdigest() != sha for path, sha in hashes.items()):
@@ -136,9 +167,11 @@ def audit(directory, now=None):
         'status': 'review_required' if errors else 'consistent_with_saved_revisions',
         'as_of': iso(now), 'packets': len(packets), 'revisions': len(revisions),
         'distinct_matched_articles': len(unique), 'counts': dict(counts), 'errors': dict(errors),
+        **({} if errors else {'selection': {key: value.summary() for key, value in selection.items()}}),
         'manifest_sha256': hashlib.sha256(json.dumps(manifest).encode()).hexdigest(),
         'limits': ('The archive timestamps reflect poll start. Equal observation times allow ties. '
-                   'Health flags describe the saved poll status. '
+                   'Health flags describe the saved poll status. Distinct article counts can overlap across flags. '
+                   'Selection uses the saved four-hour pool and counts each packet file once. '
                    'This audit cannot verify network receipt times, completeness or headline accuracy.'),
     }
 
