@@ -297,3 +297,21 @@ def test_gate_distances_keep_ties_and_missing_samples_distinct():
     for invalid in (row(99, 99), row(0, 1), row(True, 100), row(1e-310, 101)):
         with pytest.raises(ValueError):
             breakout_gates([invalid])
+
+
+@pytest.mark.parametrize("observed,valid", [
+    ("2026-11-05T15:54:59.999999Z", False),  # Before the last minute completed.
+    ("2026-11-05T15:55:00.999999Z", False),  # Before the tick that saved the bars.
+    ("2026-11-05T10:55:01-05:00", True),
+    ("2026-11-05T15:59:00Z", True),
+])
+def test_journal_cannot_confirm_a_snapshot_from_a_later_tick(tmp_path, monkeypatch, capsys, observed, valid):
+    _, _, events = setup_comparison(tmp_path)
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    rows[0]["at"] = observed
+    events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = run(tmp_path, monkeypatch, capsys, 0 if valid else 2, compare=True)
+    assert result["issues"] == ({} if valid else {"observation_precedes_snapshot": 1})
+    assert result["snapshot_matches"] == 1
+    assert result["journal_matches"] == result["matched_both"] == int(valid)
+    assert ("entry_comparison" in result) == valid

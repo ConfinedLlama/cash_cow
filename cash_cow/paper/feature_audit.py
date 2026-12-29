@@ -228,6 +228,9 @@ def audit(root, calendar, now, *, compare=False):
         latest = journal[end - 1][1] if end else None
         if latest is None or latest["qty"] != context["position_qty"]:
             issues["no_prior_observation"] += 1
+        elif key in snapshots and journal[end - 1][0] < snapshots[key][0] <= at:
+            # The runner saves the first snapshot before logging the observation.
+            issues["observation_precedes_snapshot"] += 1
         elif not same(latest["signal"], expected):
             issues["journal_feature_difference"] += 1
         else:
