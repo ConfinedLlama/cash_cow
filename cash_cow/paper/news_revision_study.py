@@ -39,6 +39,7 @@ def compare(directory):
     freshness = _freshness(archive, packets)
     bounds = _citation_bounds(archive, packets)
     reuse = _reuse(packets)
+    overlap = publication_overlap(archive, packets)
     if (bounds['all_packets']['saved'] != result['cited']
             or bounds['all_packets']['boundary_ties'] != verified['counts']['packets_with_boundary_ties']):
         raise ValueError('inconsistent_citation_denominator')
@@ -47,10 +48,63 @@ def compare(directory):
         raise ValueError('archive_changed')
     return dict(as_of=now.isoformat(), manifest_sha256=digest, counts=dict(result),
                 freshness=freshness, freshness_minutes=15, citation_bounds=bounds, reuse=reuse,
-                limits='Citation bounds vary ties independently in each packet, with no model replay. '
+                publication_overlap=overlap,
+                limits='Publication overlap varies boundary ties among eligible IDs. Ambiguous packets contribute no slots. '
+                       'Citation bounds vary ties independently in each packet, with no model replay. '
                        'Freshness includes the lower boundary for each saved revision. '
                        'Final observations are a retrospective control. Poll start does not prove receipt. '
                        'Tied latest observations count toward exposure but have no chosen revision.')
+
+
+def _publication_bounds(archive, at, selected):
+    """Bound saved ID overlap when ranking the same eligible articles by publication."""
+    if not selected:
+        return 0, 0
+    start = (at - timedelta(hours=4), 0)
+    publications = {}
+    for key, versions in archive.items():
+        eligible = [(seen, published) for seen, _, _, published in versions
+                    if seen <= at and start <= published <= (at, 0)]
+        if not eligible:
+            continue
+        latest = max(seen for seen, _ in eligible)
+        stamps = {published for seen, published in eligible if seen == latest}
+        if len(stamps) != 1:
+            return None  # No unique publication time for the latest eligible revision.
+        publications[key] = stamps.pop()
+    if not selected <= publications.keys() or len(selected) != min(8, len(publications)):
+        raise ValueError('inconsistent_publication_pool')
+
+    boundary = sorted(publications.values(), reverse=True)[len(selected) - 1]
+    newer = {key for key, stamp in publications.items() if stamp > boundary}
+    tied = {key for key, stamp in publications.items() if stamp == boundary}
+    slots = len(selected) - len(newer)
+    fixed = len(selected & newer)
+    # Fill tied slots with nonmembers first for the minimum, members first for the maximum.
+    return fixed + max(0, slots - len(tied - selected)), fixed + min(slots, len(tied & selected))
+
+
+def publication_overlap(archive, packets):
+    groups = {name: Counter(packets=0, ambiguous_packets=0, measured_slots=0,
+                            minimum_overlap=0, maximum_overlap=0, always_disjoint=0,
+                            possibly_disjoint=0, overlap_depends_on_tie=0)
+              for name in ('all_packets', 'gap_packets', 'no_gap_flag')}
+    for packet in packets:
+        ctx = packet['context']
+        selected = {item['id'] for item in ctx['news']}
+        bounds = _publication_bounds(archive, timestamp(ctx['as_of']), selected)
+        flag = 'gap_packets' if ctx['news_health']['coverage_gap'] else 'no_gap_flag'
+        for group in (groups['all_packets'], groups[flag]):
+            group['packets'] += 1
+            if bounds is None:
+                group['ambiguous_packets'] += 1
+                continue
+            low, high = bounds
+            group.update(measured_slots=len(selected), minimum_overlap=low, maximum_overlap=high,
+                         always_disjoint=int(bool(selected) and high == 0),
+                         possibly_disjoint=int(bool(selected) and low == 0),
+                         overlap_depends_on_tie=int(low != high))
+    return groups
 
 
 def _reuse(packets):

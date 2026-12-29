@@ -250,3 +250,46 @@ def test_reuse_resets_on_new_york_midnight_and_keeps_empty_packets():
     assert result['appearances']['first'] == 2
     assert result['appearances']['return_same'] == 1
     assert result['disjoint_sets'] == result['identical_sets'] == 0
+
+
+@pytest.mark.parametrize('newer,tied,lower,upper', [
+    (8, 0, 0, 0),    # The eight newest publications were observed in a previous poll.
+    (0, 8, 0, 8),    # Sixteen equal publication clocks.
+    (2, 3, 3, 6),    # Six slots, only three tied alternatives outside the saved set.
+    (0, 0, 8, 8),
+])
+def test_publication_overlap_cli(tmp_path, monkeypatch, capsys, newer, tied, lower, upper):
+    saved = [story(tmp_path, i, minutes=1, age=240) for i in range(8)]
+    for i in range(newer + tied):
+        story(tmp_path, i+10, minutes=5, age=30 if i < newer else 240)
+    story(tmp_path, 50, minutes=-1, age=10)  # Excluded by observation time.
+    story(tmp_path, 51, minutes=5, age=241)
+    packet(tmp_path, saved)
+    path = tmp_path / 'ai_decisions/fixture.json'
+    record = json.loads(path.read_bytes())
+    record['proposal'] = {'news_ids': []}
+    path.write_text(json.dumps(record))
+    result = run(tmp_path, monkeypatch, capsys)['publication_overlap']
+    assert result['all_packets'] == result['gap_packets'] == dict(
+        packets=1, ambiguous_packets=0, measured_slots=8, minimum_overlap=lower, maximum_overlap=upper,
+        always_disjoint=int(upper == 0), possibly_disjoint=int(lower == 0), overlap_depends_on_tie=int(lower != upper))
+    assert result['no_gap_flag']['packets'] == 0
+
+
+def test_publication_precision_and_ambiguous_latest_revisions():
+    # Publication differs by one nanosecond at the cutoff for eighth place.
+    published = NOW - timedelta(minutes=5)
+    older = NOW - timedelta(minutes=2)
+    base = (older, None, {}, (published, 0))
+    archive = {i: [base] for i in range(9)}
+    archive[8] = [(older, None, {}, (published, 1))]
+    selected = set(range(8))
+    assert study._publication_bounds(archive, NOW, selected) == (7, 7)
+    archive[8].append(base)
+    record = {'context': {'news': [{'id': i} for i in selected], 'as_of': NOW.isoformat(),
+                          'news_health': {'coverage_gap': False}}}
+    group = study.publication_overlap(archive, [record])['no_gap_flag']
+    assert group['ambiguous_packets'] == 1 and group['measured_slots'] == 0
+    assert group['always_disjoint'] == group['possibly_disjoint'] == 0
+    archive[8].append((NOW, None, {}, (published - timedelta(seconds=1), 0)))
+    assert study._publication_bounds(archive, NOW, selected) == (8, 8)
