@@ -40,9 +40,14 @@ def receipt(folder, roster, key, body=b'Synthetic release, not a real BLS page',
                                'reviewed_at':(completed+timedelta(seconds=600)).isoformat()}}
 
 
-def cli(folder, roster, receipts, as_of=AS_OF, mutation=None):
+def cli(folder, roster, receipts, as_of=AS_OF, mutation=None, *, raw_duration=None):
     (folder/'roster.json').write_text(json.dumps(roster))
-    (folder/'receipts.json').write_text(json.dumps(receipts))
+    payload = json.dumps(receipts)
+    if raw_duration is not None:
+        # Insert the original JSON number without first rounding it to float.
+        assert payload.count('"DURATION"') == 1
+        payload = payload.replace('"DURATION"', raw_duration)
+    (folder/'receipts.json').write_text(payload)
     script = """import socket,sys
 from pathlib import Path
 from cash_cow.packet_research import release_availability as m
@@ -106,6 +111,9 @@ def test_cli_distinguishes_restrictions_from_transport_and_unknown_slots(tmp_pat
 
 
 @pytest.mark.parametrize('wall,monotonic,expected', [
+    (2.22, 1.22, 'valid_matching'),
+    (1.22, 2.22, 'valid_matching'),
+    (2, 0.9999999999999999, 'timing_unverified'),
     (10, 9, 'valid_matching'),
     (9, 10, 'valid_matching'),
     (10.000001, 10, 'timing_unverified'),
@@ -126,6 +134,33 @@ def test_cli_both_clocks_must_fit_request_timeout(tmp_path, wall, monotonic, exp
                for row in archive['availability_by_deadline_seconds'].values())
     unit = next(row for row in report['units'] if row['unit_id'] == 'cpi_2026-01')
     assert unit['archive']['first_matching_delay_seconds'] == (wall if available else None)
+
+
+@pytest.mark.parametrize('wall,token,expected', [
+    (10, '10.00000000000000000000000000000000001', 'timing_unverified'),
+    (1, '2.00000000000000000000000000000000001', 'timing_unverified'),
+    (2, '0.99999999999999999999999999999999999', 'timing_unverified'),
+    (10, '1.00000000000000000000000000000000000e1', 'valid_matching'),
+    (0, '-1e-400', 'review_required'),
+    (0, '1e99999999999999999999999999', 'review_required'),
+])
+def test_cli_preserves_original_clock_digits(tmp_path, wall, token, expected):
+    roster, receipts = fixture(tmp_path)
+    record = receipt(tmp_path, roster, 'cpi_2026-01:archive:0', delay=wall)
+    record['monotonic_seconds'] = 'DURATION'
+    receipts['records'] = [record]
+    result = cli(tmp_path, roster, receipts, raw_duration=token)
+    assert not result.stderr and token not in result.stdout
+    report = json.loads(result.stdout)
+    if expected == 'review_required':
+        assert result.returncode == 2
+        assert report == {'status': expected, 'issues': ['invalid_release_availability_evidence']}
+        return
+    assert result.returncode == 0
+    route = report['routes']['archive']
+    assert route['outcomes'] == {'missing': 63, expected: 1}
+    assert all(r == {'available': int(expected == 'valid_matching'), 'denominator': 8}
+               for r in route['availability_by_deadline_seconds'].values())
 
 
 def test_cli_uses_completion_deadlines_and_preserves_changes_and_clusters(tmp_path):

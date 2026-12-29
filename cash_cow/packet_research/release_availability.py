@@ -6,9 +6,9 @@ This does not parse economic values or feed a trading/model packet.
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
-import math
 from pathlib import Path
 
 from .release_plan import (DEADLINES, ROUTES, build_plan, fields, read_json,
@@ -25,6 +25,17 @@ def body_digest(path):
     if not raw or len(raw) > 5_000_000:
         raise ValueError('invalid_body_size')
     return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def _timing_verified(wall, duration):
+    if not timedelta(0) <= wall <= timedelta(seconds=10) or duration > 10:
+        return False
+    # Build the inclusive bounds from whole wall microseconds. Subtracting
+    # floats can misclassify exactly one second of skew (e.g. 2.22 - 1.22).
+    one_second = timedelta(seconds=1)
+    lower = Decimal(str((wall - one_second).total_seconds()))
+    upper = Decimal(str((wall + one_second).total_seconds()))
+    return lower <= duration <= upper
 
 
 def evaluate(roster, receipts, directory, as_of):
@@ -61,7 +72,11 @@ def evaluate(roster, receipts, directory, as_of):
         attempt = attempts[key]
         started, completed = timestamp(record['started_at']), timestamp(record['completed_at'])
         duration, size, outcome = record['monotonic_seconds'], record['body_size'], record['outcome']
-        if (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0
+        if type(duration) not in (int, float, Decimal):
+            raise ValueError('invalid_receipt_duration')
+        # Direct callers can supply the same numbers as the journal's JSON encoder.
+        duration = Decimal(str(duration))
+        if (not duration.is_finite() or duration < 0
                 or type(size) is not int or size < 0 or not isinstance(outcome, str) or outcome not in OUTCOMES
                 or started > cutoff or completed > cutoff):
             raise ValueError('invalid_receipt_timing_or_outcome')
@@ -96,12 +111,10 @@ def evaluate(roster, receipts, directory, as_of):
         # failed a higher-priority timing check. Count skips independently.
         if outcome == 'access_restricted':
             restricted[attempt['route']] += 1
-        wall = (completed-started).total_seconds()
         start_delay = (started-timestamp(attempt['scheduled_at'])).total_seconds()
         if not 0 <= start_delay <= 10:
             reason = 'missed_slot_started_early_or_late'
-        # Clock agreement cannot extend the request timeout on either clock.
-        elif not 0 <= wall <= 10 or duration > 10 or abs(wall-duration) > 1:
+        elif not _timing_verified(completed - started, duration):
             reason = 'timing_unverified'
         elif outcome != 'response':
             reason = outcome
@@ -169,12 +182,12 @@ def main():
         if timestamp(args.as_of) > datetime.now(timezone.utc):
             raise ValueError('future_observation')
         roster, roster_hash = read_json(args.roster)
-        receipts, receipt_hash = read_json(args.receipts)
+        receipts, receipt_hash = read_json(args.receipts, parse_float=Decimal)
         result = evaluate(roster, receipts, args.receipts.parent, args.as_of)
-        if read_json(args.roster)[1] != roster_hash or read_json(args.receipts)[1] != receipt_hash:
+        if read_json(args.roster)[1] != roster_hash or read_json(args.receipts, parse_float=Decimal)[1] != receipt_hash:
             raise ValueError('inputs_changed')
         result.update(roster_file_sha256=roster_hash, receipts_file_sha256=receipt_hash)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, InvalidOperation):
         print(json.dumps({'status':'review_required', 'issues':['invalid_release_availability_evidence']}))
         return 2
     print(json.dumps(result, indent=2))

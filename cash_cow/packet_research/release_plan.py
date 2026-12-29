@@ -58,7 +58,8 @@ def validate_roster(roster, as_of):
     fields(roster, 'schema protocol_id protocol_sha256 code_sha256 frozen_at prospective_start schedule_sources units')
     if roster['schema'] != 'release_roster_v1' or roster['protocol_id'] != 'release_capture_protocol_v1':
         raise ValueError('unsupported_protocol')
-    sha256(roster['protocol_sha256']); sha256(roster['code_sha256'])
+    sha256(roster['protocol_sha256'])
+    sha256(roster['code_sha256'])
     cutoff, frozen, start = map(timestamp, (as_of, roster['frozen_at'], roster['prospective_start']))
     if not frozen <= cutoff or not frozen < start:
         raise ValueError('invalid_freeze_time')
@@ -68,7 +69,8 @@ def validate_roster(roster, as_of):
     source_by_month = {}
     for source in sources:
         fields(source, 'month url sha256 received_at reviewed_at')
-        month_number(source['month']); sha256(source['sha256'])
+        month_number(source['month'])
+        sha256(source['sha256'])
         year, month = source['month'].split('-')
         if source['url'] != f'https://www.bls.gov/schedule/{year}/{month}_sched_list.htm':
             raise ValueError('invalid_schedule_url')
@@ -107,7 +109,8 @@ def validate_roster(roster, as_of):
         unit_id = f'{family}_{unit["reference_month"]}'
         if unit_id in unit_ids:
             raise ValueError('duplicate_unit')
-        unit_ids.add(unit_id); used_months.add(release_month)
+        unit_ids.add(unit_id)
+        used_months.add(release_month)
         families.setdefault(family, []).append((period, scheduled))
         releases.append((unit_id, unit, scheduled))
     if set(families) != set(FAMILIES) or used_months != set(source_by_month):
@@ -138,7 +141,7 @@ def build_plan(roster, as_of):
             'attempts': attempts, 'limits': LIMITS}
 
 
-def read_json(path):
+def read_json(path, *, parse_float=float):
     if path.is_symlink():
         raise ValueError('symlink_input')
     with path.open('rb') as stream:
@@ -152,7 +155,7 @@ def read_json(path):
                 raise ValueError('duplicate_json_key')
             result[key] = value
         return result
-    value = json.loads(raw, object_pairs_hook=unique_pairs)
+    value = json.loads(raw, object_pairs_hook=unique_pairs, parse_float=parse_float)
     return value, hashlib.sha256(raw).hexdigest()
 
 
