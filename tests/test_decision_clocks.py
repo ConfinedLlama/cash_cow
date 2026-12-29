@@ -102,3 +102,39 @@ def test_cli_checks_attempt_inputs_before_a_response_exists(tmp_path, status, fi
     assert report['completed_packets_with_news'] == report['completed_proposals_citing_news'] == 0
     assert report['completed_actions'] == {}
     assert report['response_latency_seconds'] == {'min': None, 'max': None}
+
+
+@pytest.mark.parametrize('status', ['completed', 'failed', 'pending'])
+@pytest.mark.parametrize('case,issue', [
+    ('exact', None), ('empty', None), ('eight', None),
+    ('old', 'packet_news_outside_window'),
+    ('too_many', 'invalid_packet_news_selection'),
+    ('duplicate', 'invalid_packet_news_selection'),
+    ('unordered', 'invalid_packet_news_selection'),
+    ('not_list', 'invalid_packet_news_selection'),
+])
+def test_cli_checks_frozen_news_selection_even_before_completion(tmp_path, status, case, issue):
+    from test_decision_audit import provenance_fixture
+
+    path, record = provenance_fixture(tmp_path, status)
+    context = record['context']
+    rows = context['news']
+    rows[0]['published_at'] = '2026-11-05T06:59:00-05:00'  # Exactly four hours before the packet.
+    if case == 'old':
+        rows[0]['published_at'] = '2026-11-05T11:58:59.999999999Z'
+    elif case == 'empty':
+        context['news'] = []
+    elif case == 'not_list':
+        context['news'] = {}
+    elif case == 'duplicate':
+        rows.append(rows[0].copy())
+    elif case == 'unordered':
+        rows.insert(0, dict(rows[0], id='private-older', updated_at='2026-11-05T15:58:59Z',
+                            first_observed_at='2026-11-05T15:58:59Z'))
+    elif case in ('too_many', 'eight'):
+        rows.extend(dict(rows[0], id=f'private-{i}') for i in range(8 if case == 'too_many' else 7))
+    write(path, record)
+    result = check_cli(tmp_path, issue is None)
+    assert result['errors'] == ({issue: 1} if issue else {})
+    assert result['decision_statuses'] == {status: 1}
+    assert result['unique_records'] == 1

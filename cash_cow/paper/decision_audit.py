@@ -79,6 +79,35 @@ def check_provenance(record, config, errors):
             errors['packet_capital_mismatch'] += 1
 
 
+def check_packet_news(items, observed, errors):
+    """Validate the frozen selector's local constraints without inferring feed completeness."""
+    if not isinstance(items, list):
+        errors['invalid_packet_news_selection'] += 1
+        return
+    invalid = len(items) > 8
+    ids = set()
+    previous = None
+    start = (observed - timedelta(hours=4), 0)
+    for item in items:
+        key = item.get('id')
+        if not isinstance(key, str) or not key.strip() or key in ids:
+            invalid = True
+        else:
+            ids.add(key)
+        first = timestamp(item['first_observed_at'])
+        if previous is not None and first > previous:
+            invalid = True
+        previous = first
+        published = provider_timestamp(item['published_at'])
+        updated = provider_timestamp(item['updated_at'])
+        if published < start:
+            errors['packet_news_outside_window'] += 1
+        if not (published <= updated <= (first, 0) and first <= observed):
+            errors['noncausal_packet_news'] += 1
+    if invalid:
+        errors['invalid_packet_news_selection'] += 1
+
+
 def audit(directory, config, now=None):
     directory = Path(directory)
     now = now or datetime.now(timezone.utc)
@@ -152,12 +181,7 @@ def audit(directory, config, now=None):
                 errors['expired_pending_decision'] += 1
             # The writer persists the context before requesting a proposal.
             # Unfinished attempts must obey the same information cutoff.
-            for item in context['news']:
-                first = timestamp(item['first_observed_at'])
-                published = provider_timestamp(item['published_at'])
-                updated = provider_timestamp(item['updated_at'])
-                if not (published <= updated <= (first, 0) and first <= observed):
-                    errors['noncausal_packet_news'] += 1
+            check_packet_news(context['news'], observed, errors)
             quote, remainder_ns = provider_timestamp(context['quote']['t'])
             # Compare integer nanoseconds so flooring a timestamp cannot move
             # a quote just beyond the future tolerance back onto its boundary.
