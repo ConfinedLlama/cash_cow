@@ -20,6 +20,9 @@ from .ai import validate_proposal
 # DecisionProvider hashes PROMPT alone, including the final newline. Pin the
 # original digest so a later writer cannot silently redefine the closed trial.
 V1_PROMPT_SHA256 = 'b109c3be22c5752923b9490171d589c9b47c4705d575c094a078aa303d826de6'
+# Freeze the v1 prompt length alongside its digest, independent of future writers.
+V1_SUBSCRIPTION_PREFIX_BYTES = 1_093 + len(b'\nUse only the supplied packet. Do not use tools.\n')
+V1_SUBSCRIPTION_LIMIT_BYTES = 20_000
 
 
 def decode(raw):
@@ -63,6 +66,12 @@ def check_provenance(record, config, errors):
     if advisor_configured or 'model' in ai or 'prompt_sha256' in record:
         if record.get('prompt_sha256') != V1_PROMPT_SHA256:
             errors['decision_prompt_mismatch'] += 1
+    # Pending evidence precedes the size check, and rejection can produce a
+    # failed record. Only a completed subscription proposal implies it passed.
+    if record['status'] == 'completed' and ai.get('backend') == 'codex_subscription':
+        packet = json.dumps(context, sort_keys=True).encode('utf-8')
+        if V1_SUBSCRIPTION_PREFIX_BYTES + len(packet) > V1_SUBSCRIPTION_LIMIT_BYTES:
+            errors['oversized_subscription_request'] += 1
     if advisor_configured or 'symbol' in config:
         if config.get('symbol') != 'SPY' or context.get('symbol') != 'SPY':
             errors['packet_symbol_mismatch'] += 1

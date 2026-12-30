@@ -432,6 +432,45 @@ def test_cli_accepts_exact_writer_prompt_and_configured_identity(tmp_path):
     assert all(value not in result.stdout for value in ('private-', path.stem, record['prompt_sha256']))
 
 
+@pytest.mark.parametrize('backend,status,size,oversized', [
+    ('codex_subscription', 'completed', 20_000, False),
+    ('codex_subscription', 'completed', 20_001, True),
+    ('codex_subscription', 'pending', 20_001, False),
+    ('codex_subscription', 'failed', 20_001, False),
+    ('responses_api', 'completed', 20_001, False),
+    (None, 'completed', 20_001, False),
+])
+def test_cli_checks_completed_subscription_request_bytes(tmp_path, backend, status, size, oversized):
+    from cash_cow.paper.ai import PROMPT
+
+    path, record = provenance_fixture(tmp_path, status)
+    config_path = tmp_path/'configs/paper_ai_v1.json'
+    config = json.loads(config_path.read_bytes())
+    if backend:
+        config['ai'].update(backend=backend, daily_request_limit=80)
+        write(config_path, config)
+
+    # Match CodexAdvisor's stdin, including JSON whitespace and Unicode escapes.
+    context = record['context']
+    context['event_watchlist'] = [{'label': 'private-"📈"\n'}]
+    prefix = PROMPT + '\nUse only the supplied packet. Do not use tools.\n'
+    payload = prefix + json.dumps(context, sort_keys=True)
+    context['event_watchlist'][0]['label'] += 'x' * (size - len(payload.encode()))
+    assert len((prefix + json.dumps(context, sort_keys=True)).encode()) == size
+    # The stored evidence envelope and on-disk encoding do not count.
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=4), encoding='utf-8')
+    before = path.read_bytes()
+    result = run_cli(tmp_path)
+    assert result.returncode == (2 if oversized else 0) and not result.stderr
+    assert 'private-' not in result.stdout and path.stem not in result.stdout
+    report = json.loads(result.stdout)
+    assert report['errors'] == ({'oversized_subscription_request': 1} if oversized else {})
+    assert report['decision_statuses'] == {status: 1}
+    assert report['completed_actions'] == ({'HOLD': 1} if status == 'completed' else {})
+    assert report['preflight_attempts'] == 1 and report['unique_records'] == 1
+    assert path.read_bytes() == before
+
+
 def test_cli_rejects_duplicate_config_model_even_when_last_value_matches(tmp_path):
     provenance_fixture(tmp_path)
     path = tmp_path/'configs/paper_ai_v1.json'
