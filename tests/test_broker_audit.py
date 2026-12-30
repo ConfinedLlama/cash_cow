@@ -499,3 +499,18 @@ def test_cli_checks_exact_cash_and_preserves_runner_guard(
         assert abs(report["cash_difference_usd"]) > .02
     else:
         assert abs(report["cash_difference_usd"]) == .02
+
+
+@pytest.mark.parametrize('limit,invalid', [('100', False), ('0', True), (None, True)])
+def test_unanswered_entry_checks_terms_and_remains_pending(tmp_path, monkeypatch, capsys, limit, invalid):
+    state, cfg, account, _, order = filled_entry()
+    del order['broker']
+    order['payload']['limit_price'] = limit
+    account['cash'] = '100000'
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, [])
+    before = journal.read_bytes()
+    code, report = run_cli(capsys)
+    assert code == 2 and report['pending_intents'] == 1
+    assert 'unresolved_order_intents' in report['issues']
+    assert ('unregistered_order_terms' in report['issues']) is invalid
+    assert journal.read_bytes() == before

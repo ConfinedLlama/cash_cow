@@ -59,6 +59,30 @@ def _execution_number(value):
     return exact
 
 
+def _legacy_terms(payload, broker):
+    # Only the offline scorecard permits minimal records. Any supplied
+    # pricing or hours field requires full checks, even before a reply.
+    return all('extended_hours' not in row and 'limit_price' not in row
+               for row in (payload, broker) if row is not None)
+
+
+def _intent_issues(payload, requested):
+    buy = payload['side'] == 'buy'
+    if payload['type'] != ('limit' if buy else 'market') or payload.get('extended_hours') is not False:
+        return ['unregistered_order_terms']
+    if buy:
+        try:
+            limit = _execution_number(payload.get('limit_price'))
+        except (ValueError, ArithmeticError):
+            # Preserve the unresolved count even if an intent lacks a valid limit.
+            return ['unregistered_order_terms']
+        if limit <= 0 or requested != requested.to_integral_value():
+            return ['unregistered_order_terms']
+    elif payload.get('limit_price') is not None:
+        return ['unregistered_order_terms']
+    return []
+
+
 def _execution_issues(payload, broker, *, allow_legacy_terms):
     """Enforce cumulative fills independently of optional legacy pricing terms."""
     issues = []
@@ -83,22 +107,13 @@ def _execution_issues(payload, broker, *, allow_legacy_terms):
     elif broker.get('filled_avg_price') is not None:
         raise ValueError('price_without_fill')
 
-    # Only the offline scorecard supports older, minimal records. Supplied
-    # terms on either side always require the full registered checks.
-    if allow_legacy_terms and all(
-        'extended_hours' not in row and 'limit_price' not in row for row in (payload, broker)
-    ):
+    if allow_legacy_terms and _legacy_terms(payload, broker):
         return issues
 
+    issues.extend(_intent_issues(payload, requested))
     buy = payload['side'] == 'buy'
-    if payload['type'] != ('limit' if buy else 'market') or payload.get('extended_hours') is not False:
-        issues.append('unregistered_order_terms')
     if buy:
         limit = _execution_number(payload['limit_price'])
-        if limit <= 0 or requested != requested.to_integral_value():
-            issues.append('unregistered_order_terms')
-    elif payload.get('limit_price') is not None:
-        issues.append('unregistered_order_terms')
 
     if broker.get('extended_hours') is not False:
         issues.append('broker_hours_mismatch')
@@ -127,7 +142,8 @@ def checked_orders(orders, *, allow_legacy_terms=False):
             raise ValueError('Invalid intent')
         broker = order.get('broker')
         if broker is None:
-            yield order, []
+            legacy = allow_legacy_terms and _legacy_terms(payload, broker)
+            yield order, [] if legacy else _intent_issues(payload, _execution_number(payload['qty']))
             continue
         if not isinstance(broker, dict):
             raise ValueError('invalid_order')

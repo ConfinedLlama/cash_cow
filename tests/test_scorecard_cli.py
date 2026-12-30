@@ -571,3 +571,22 @@ def test_fetch_cli_stops_before_saving_backward_receipt(tmp_path, monkeypatch, c
         scorecard.main()
     assert error.value.code == 2 and not capsys.readouterr().out
     assert not target.exists()
+
+
+@pytest.mark.parametrize('key,changes', [
+    ('entry', {'type': 'market'}),
+    ('entry', {'limit_price': '0'}),
+    ('entry', {'limit_price': None}),
+    ('entry', {'extended_hours': True}),
+    ('entry', {'qty': '1.5'}),
+    ('exit', {'type': 'limit'}),
+    ('exit', {'limit_price': '100'}),
+])
+def test_unanswered_orders_still_require_registered_terms(tmp_path, key, changes):
+    orders = order_fixture(tmp_path)
+    del orders[key]['broker']
+    orders[key]['payload'].update(changes)
+    result = score_orders(tmp_path, orders)
+    assert result.returncode == 2 and not result.stdout
+    assert 'Scorecard evidence changed or is unverifiable' in result.stderr
+    assert 'Traceback' not in result.stderr
