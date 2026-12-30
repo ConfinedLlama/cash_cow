@@ -4,7 +4,7 @@ This checks internal consistency, not exchange authenticity or clock accuracy.
 Legacy tick-start archives must never be promoted to response receipts.
 """
 from datetime import datetime, time, timedelta
-import math
+from decimal import Decimal
 import re
 from zoneinfo import ZoneInfo
 
@@ -41,17 +41,25 @@ def bar_rows(payload):
     return prices
 
 
+def receipt_timing_matches(wall_elapsed, elapsed):
+    """Both clocks must record at most 60 seconds and agree within one second."""
+    if type(elapsed) not in (int, float) or not 0 <= elapsed <= 60:
+        return False
+    if not timedelta(0) <= wall_elapsed <= timedelta(seconds=60):
+        return False
+    # Compare the serialized number with exact bounds. Subtracting binary
+    # floats can turn 2.22 - 1.22 into a value just above one second.
+    wall_seconds = Decimal(wall_elapsed // timedelta(microseconds=1)).scaleb(-6)
+    return wall_seconds - 1 <= Decimal(str(elapsed)) <= wall_seconds + 1
+
+
 def validate_receipt(receipt, cutoff):
     if not isinstance(receipt, dict) or set(receipt) != {
         'request_started_at', 'received_at', 'elapsed_seconds', 'payload_sha256', 'payload'
     }:
         raise ValueError('invalid_receipt_schema')
     start, end = timestamp(receipt['request_started_at']), timestamp(receipt['received_at'])
-    elapsed = receipt['elapsed_seconds']
-    if (isinstance(elapsed, bool) or not isinstance(elapsed, (int, float))
-            or not math.isfinite(elapsed) or not 0 <= elapsed <= 60
-            or not start <= end <= cutoff
-            or abs((end-start).total_seconds()-elapsed) > 1):
+    if end > cutoff or not receipt_timing_matches(end - start, receipt['elapsed_seconds']):
         raise ValueError('invalid_receipt_timing')
     if digest(receipt['payload']) != receipt['payload_sha256']:
         raise ValueError('receipt_payload_hash_mismatch')

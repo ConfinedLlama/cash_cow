@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from cash_cow.paper.client import APIError, PaperClient, TransportError, iso
 from .clocks import broker_clock_matches, timestamp
-from .receipts import bar_rows, regular_session
+from .receipts import bar_rows, receipt_timing_matches, regular_session
 
 VERSION = 'receipt_capture_v1'
 NY = ZoneInfo('America/New_York')
@@ -29,14 +29,17 @@ def encoded(value):
 def timed_read(call, wall, monotonic):
     started, tick = wall(), monotonic()
     payload = call()
-    elapsed, received = monotonic()-tick, wall()
-    if started.tzinfo is None or received.tzinfo is None:
+    finished, received = monotonic(), wall()
+    if started.utcoffset() is None or received.utcoffset() is None:
         raise ValueError('timezone_missing')
-    wall_elapsed = (received-started).total_seconds()
-    if not math.isfinite(elapsed) or not 0 <= elapsed <= 60 or abs(wall_elapsed-elapsed) > 1:
-        raise ValueError('clock_discontinuity_or_slow_request')
-    if wall_elapsed < 0:
+    if type(tick) not in (int, float) or type(finished) not in (int, float):
+        raise ValueError('invalid_monotonic_clock')
+    elapsed = finished - tick
+    wall_elapsed = received.astimezone(timezone.utc) - started.astimezone(timezone.utc)
+    if wall_elapsed < timedelta(0):
         raise ValueError('clock_went_backwards')
+    if not receipt_timing_matches(wall_elapsed, elapsed):
+        raise ValueError('clock_discontinuity_or_slow_request')
     return {'request_started_at': iso(started), 'received_at': iso(received),
             'elapsed_seconds': elapsed, 'payload_sha256': hashlib.sha256(encoded(payload)).hexdigest(),
             'payload': payload}
