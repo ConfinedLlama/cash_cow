@@ -4,6 +4,7 @@ Report all calendar gaps and close discrepancies without repairing prices,
 changing the frozen validator, fetching data or evaluating strategies.
 """
 import csv
+from fractions import Fraction
 import gzip
 import hashlib
 import io
@@ -79,14 +80,26 @@ def positive_prices(series):
             and np.isfinite(series.to_numpy()).all() and (series > 0).all())
 
 
+def _price_difference_bps(reference, comparison):
+    # Preserve the parsed decimal prices through subtraction. Rounding the
+    # ratio first can turn exactly 10 bp into a breach in either direction.
+    try:
+        ratio = Fraction(str(reference)) / Fraction(str(comparison))
+        if float(ratio) > 0:
+            return float((ratio - 1) * 10000)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        raise ValueError('Unrepresentable close discrepancy') from None
+    raise ValueError('Unrepresentable close discrepancy')
+
+
 def difference_bps(reference, comparison):
     """Compute a bounded scalar or aligned series on validated positive prices."""
-    with np.errstate(over='ignore', under='ignore', divide='ignore', invalid='ignore'):
-        ratio = reference / comparison
-        result = (ratio - 1) * 10000
-    if not np.all(ratio > 0) or not np.all(np.isfinite(result)):
-        raise ValueError('Unrepresentable close discrepancy')
-    return result
+    if isinstance(reference, pd.Series):
+        # Series.combine can narrow a result to the first source's dtype.
+        left, right = reference.align(comparison)
+        values = [_price_difference_bps(a, b) for a, b in zip(left.array, right.array, strict=True)]
+        return pd.Series(values, index=left.index, dtype=float)
+    return _price_difference_bps(reference, comparison)
 
 
 def diagnose(minute_index, daily_close, reference_close, start, end):

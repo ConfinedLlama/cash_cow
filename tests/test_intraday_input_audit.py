@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import pandas as pd
 import pytest
 
 from cash_cow.data import sha256
-from cash_cow.intraday.input_audit import audit_cache, diagnose
+from cash_cow.intraday.input_audit import audit_cache, diagnose, difference_bps
 
 
 def inputs():
@@ -38,6 +39,39 @@ def test_reports_all_gaps_discrepancies_and_utc_boundary_spillover():
     assert result['minute_rows_outside_local_date_interval'] == 1
     assert len(result['close_discrepancies_over_10bps']) == 2
     assert result['max_absolute_close_difference_bps'] == pytest.approx(100)
+
+
+def test_close_threshold_excludes_exact_boundary_but_flags_next_price_in_both_directions():
+    minutes, daily, reference = inputs()
+    daily.iloc[:] = [102., 101.]
+    reference.iloc[:] = [102.102, 100.899]
+    result = diagnose(minutes, daily, reference, '2022-11-23', '2022-11-26')
+    assert result['issues'] == []
+    assert result['max_absolute_close_difference_bps'] == 10
+    assert result['close_discrepancies_over_10bps'] == {}
+    assert difference_bps(102.102, 102.) == 10
+    assert difference_bps(100.899, 101.) == -10
+
+    reference.iloc[:] = [math.nextafter(102.102, math.inf), math.nextafter(100.899, 0)]
+    result = diagnose(minutes, daily, reference, '2022-11-23', '2022-11-26')
+    assert result['issues'] == ['daily_close_difference_exceeds_10bps']
+    flagged = result['close_discrepancies_over_10bps']
+    assert flagged['2022-11-23'] > 10
+    assert flagged['2022-11-25'] < -10
+
+
+def test_close_difference_preserves_alignment_and_precision_across_sources():
+    reference = pd.Series([102.102, 100.899], index=['a', 'b'], dtype='float32')
+    comparison = pd.Series([101., 101.99999999999], index=['b', 'a'], dtype='float64')
+    result = difference_bps(reference, comparison)
+    assert result['a'] == difference_bps(reference['a'], comparison['a']) > 10
+    assert result['b'] == -10
+
+
+@pytest.mark.parametrize('a,b', [(1e-300, 1e300), (1e300, 1e-300)])
+def test_close_difference_rejects_unrepresentable_ratios(a, b):
+    with pytest.raises(ValueError, match='Unrepresentable'):
+        difference_bps(a, b)
 
 
 def test_missing_daily_and_reference_dates_are_explicit():
