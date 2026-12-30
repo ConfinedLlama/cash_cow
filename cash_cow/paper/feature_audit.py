@@ -19,6 +19,7 @@ from cash_cow.packet_research.clocks import timestamp
 
 from . import attendance, decision_audit, scorecard
 from .decision_coverage import sources, verified_bytes
+from .quote_costs import quote_costs
 from .strategy import signal
 
 
@@ -156,7 +157,7 @@ def compare_entries(records, config):
     }
 
 
-def audit(root, calendar, now, *, compare=False):
+def audit(root, calendar, now, *, compare=False, costs=False):
     directory = root / "data/telemetry/paper_ai_v1"
     before = inventory(root, calendar, directory)
     cfg = decode_object(verified_bytes(root / "configs/paper_ai_v1.json", before))
@@ -207,7 +208,7 @@ def audit(root, calendar, now, *, compare=False):
         if path.parent != directory / "ai_decisions":
             continue
         record = decode_object(verified_bytes(path, before))
-        if compare:
+        if compare or costs:
             records.append(record)
         context = record["context"]
         packets += 1
@@ -245,6 +246,7 @@ def audit(root, calendar, now, *, compare=False):
         both += replay_ok and observation_ok
 
     comparison = compare_entries(records, cfg) if compare and not issues else None
+    pricing = quote_costs(records, cfg) if costs and not issues else None
     if not packets or packets != decisions["unique_records"] or before != inventory(root, calendar, directory):
         raise ValueError("missing_or_changed_evidence")
     manifest = {p.name: digest for p, digest in before.items() if p.parent == directory / "bars"}
@@ -252,6 +254,7 @@ def audit(root, calendar, now, *, compare=False):
         "status": "review_required" if issues else "consistent_features",
         "issues": dict(issues),
         **({"entry_comparison": comparison} if comparison else {}),
+        **({"quote_costs": pricing} if pricing else {}),
         "as_of": now.isoformat(),
         "packets": packets,
         "matched_both": both,
@@ -273,9 +276,12 @@ def main():
     parser.add_argument("--calendar", type=Path, required=True)
     parser.add_argument("--compare-entries", action="store_true",
                         help="Compare the v1 opening range signal and AI proposals on verified flat packets")
+    parser.add_argument("--quote-costs", action="store_true",
+                        help="Measure whole-share sizing and same-quote costs on verified flat packets")
     args = parser.parse_args()
     try:
-        result = audit(ROOT, args.calendar, datetime.now(timezone.utc), compare=args.compare_entries)
+        result = audit(ROOT, args.calendar, datetime.now(timezone.utc),
+                       compare=args.compare_entries, costs=args.quote_costs)
     except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError):
         result = {"status": "review_required", "issues": {"invalid_or_changed_feature_evidence": 1}}
     print(json.dumps(result, indent=2, allow_nan=False))

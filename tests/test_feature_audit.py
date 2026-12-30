@@ -31,7 +31,7 @@ def setup(root):
     decision = next((d / "ai_decisions").iterdir())
     record = json.loads(decision.read_bytes())
     features = signal(bars, start, at)
-    record["context"].update(features=features, feed="iex", sleeve_nav=1998)
+    record["context"].update(features=features, feed="iex", symbol="SPY", sleeve_nav=1998)
     save(decision, record)
     events = d / "events.jsonl"
     obs = {"kind": "observation", "signal": features, "qty": 0, "at": at.isoformat(),
@@ -40,7 +40,7 @@ def setup(root):
     return snap, decision, events
 
 
-def run(root, monkeypatch, capsys, code, *, compare=False):
+def run(root, monkeypatch, capsys, code, *, compare=False, costs=False):
     from cash_cow.paper import feature_audit
 
     class Clock(datetime):
@@ -52,7 +52,11 @@ def run(root, monkeypatch, capsys, code, *, compare=False):
     monkeypatch.setattr(feature_audit, "ROOT", root)
     monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("unexpected network activity"))
     args = ["feature_audit", "--calendar", str(root / "calendar.json")]
-    monkeypatch.setattr(sys, "argv", args + (["--compare-entries"] if compare else []))
+    if compare:
+        args.append("--compare-entries")
+    if costs:
+        args.append("--quote-costs")
+    monkeypatch.setattr(sys, "argv", args)
     assert feature_audit.main() == code
     output = capsys.readouterr()
     assert not output.err
@@ -315,3 +319,79 @@ def test_journal_cannot_confirm_a_snapshot_from_a_later_tick(tmp_path, monkeypat
     assert result["snapshot_matches"] == 1
     assert result["journal_matches"] == result["matched_both"] == int(valid)
     assert ("entry_comparison" in result) == valid
+
+
+SIZING = dict(symbol="SPY", capital=2000, allocation=0.95, entry_limit_buffer_bps=2)
+
+
+def test_cost_cli_uses_cent_ceiling_and_charges_both_sides(tmp_path, monkeypatch, capsys):
+    _, packet, _ = setup_comparison(tmp_path)
+    path = tmp_path / "configs/paper_ai_v1.json"
+    save(path, {**json.loads(path.read_bytes()), **SIZING})
+    record = json.loads(packet.read_bytes())
+    record["context"]["quote"].update(bp=600, ap=600.1)
+    save(packet, record)
+    before = packet.read_bytes()
+    assert "quote_costs" not in run(tmp_path, monkeypatch, capsys, 0)
+    report = run(tmp_path, monkeypatch, capsys, 0, costs=True, compare=True)
+    costs = report["quote_costs"]
+    assert costs["whole_shares"] == {"3": 1}
+    assert costs["completed_flat"] == costs["sized_packets"] == 1
+    assert costs["allocation_at_limit_pct"]["median"] == pytest.approx(600.23 * 3 / 20)
+    assert costs["spread_bps"]["median"] == 1.5
+    assert costs["ask_overlay_bps"]["median"] == pytest.approx(4 + 3 * 1200.1 / 1000)
+    for key, price in [("ask_to_bid_bps", 600.1), ("limit_to_bid_bps", 600.23)]:
+        expected = 5 * (3 * (price - 600) + 0.8 + 0.0002 * 3 * (price + 600))
+        assert costs[key] == pytest.approx(dict.fromkeys(("min", "median", "max"), expected))
+    assert "entry_comparison" in report and packet.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["allocation", "capital", "entry_limit_buffer_bps", "symbol",
+                                    "nav", "cross", "race"])
+def test_cost_cli_requires_stable_matching_evidence(tmp_path, monkeypatch, capsys, change):
+    from cash_cow.paper import feature_audit
+
+    snap, packet, _ = setup_comparison(tmp_path)
+    path = tmp_path / "configs/paper_ai_v1.json"
+    cfg = {**json.loads(path.read_bytes()), **SIZING}
+    if change in SIZING:
+        cfg[change] = 1
+    elif change == "race":
+        price = feature_audit.quote_costs
+
+        def swap(*args):
+            result = price(*args)
+            snap.write_bytes(snap.read_bytes() + b" ")
+            return result
+
+        monkeypatch.setattr(feature_audit, "quote_costs", swap)
+    else:
+        record = json.loads(packet.read_bytes())
+        if change == "nav":
+            record["context"]["sleeve_nav"] = 2000
+        else:
+            record["context"]["quote"]["bp"] = 601
+        save(packet, record)
+    save(path, cfg)
+    report = run(tmp_path, monkeypatch, capsys, 2, costs=True)
+    assert report["issues"] and "quote_costs" not in report
+
+
+def test_cost_ranges_exclude_zero_size_open_positions_and_unfinished_requests():
+    from cash_cow.paper.quote_costs import quote_costs
+
+    def row(nav, price, qty=0, status="completed"):
+        return {"status": status, "context": {"position_qty": qty, "sleeve_nav": nav,
+                                              "quote": {"bp": price, "ap": price}}}
+
+    skipped = [row(1, 100), row(2000, 100, qty=1), row(2000, 100, status="pending")]
+    result = quote_costs(skipped, SIZING)
+    assert result["whole_shares"] == {"0": 1} and result["sized_packets"] == 0
+    assert result["ask_to_bid_bps"] is None and result["limit_to_bid_bps"] is None
+    result = quote_costs(skipped + [row(3000, 10), row(1000, 50)], SIZING)
+    assert result["whole_shares"] == {"0": 1, "18": 1, "189": 1}
+    assert result["completed_flat"] == 3 and result["sized_packets"] == 2
+    assert result["spread_bps"]["max"] == 0
+    assert result["ask_overlay_bps"]["max"] == pytest.approx(10 * 189 * (.0035 + .002))
+    assert result["limit_to_bid_bps"]["min"] == pytest.approx(5 * (0.18 + .8 + 18 * .0002 * 100.01))
+    assert result["allocation_at_limit_pct"]["median"] == pytest.approx((18 * 50.01 + 189 * 10.01) / 40)
