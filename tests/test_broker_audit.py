@@ -514,3 +514,52 @@ def test_unanswered_entry_checks_terms_and_remains_pending(tmp_path, monkeypatch
     assert 'unresolved_order_intents' in report['issues']
     assert ('unregistered_order_terms' in report['issues']) is invalid
     assert journal.read_bytes() == before
+
+
+@pytest.mark.parametrize("case,issue", [
+    ("exact", None), ("round_up", None), ("future_boundary", None), ("age_boundary", None),
+    ("higher_limit", "entry_limit_quote_mismatch"), ("subcent", "entry_limit_quote_mismatch"),
+    ("crossed", "invalid_entry_quote"), ("missing", "invalid_entry_quote"),
+    ("wide", "entry_spread_exceeded"), ("late", "entry_quote_time_mismatch"),
+    ("future", "entry_quote_time_mismatch"), ("private", "invalid_entry_quote"),
+    ("no_reply", "entry_limit_quote_mismatch"),
+])
+def test_cli_cross_checks_saved_entry_quote_even_when_broker_agrees(
+    tmp_path, monkeypatch, capsys, case, issue
+):
+    state, cfg, account, positions, order = filled_entry()
+    quote = dict(bp="599.99", ap="600", t="2026-11-05T15:55:00Z")
+    order.update(created_at="2026-11-05T15:55:05Z", reference_quote=quote)
+    price = "600.12"
+    if case == "round_up":
+        quote["ap"] = "600.01"
+        price = "600.14"
+    elif case in ("higher_limit", "no_reply"):
+        price = "601"
+    elif case == "subcent":
+        price = "600.12000000000000001"
+    elif case == "crossed":
+        quote["bp"] = "601"
+    elif case == "wide":
+        quote["bp"] = "595"
+    elif case == "private":
+        quote["t"] = "PRIVATE_CLOCK"
+    elif case == "missing":
+        del order["reference_quote"]
+    elif case in ("future", "future_boundary"):
+        quote["t"] = "2026-11-05T15:55:10" + (".000000001Z" if case == "future" else "Z")
+    elif case in ("late", "age_boundary"):
+        quote["t"] = ("2026-11-05T15:54:04.999999999Z" if case == "late" else "2026-11-05T15:54:05Z")
+    order["payload"]["limit_price"] = order["broker"]["limit_price"] = price
+    if case == "no_reply":
+        del order["broker"]
+        positions = []
+        account["cash"] = "100000"
+    _, journal, _ = configure_cli(tmp_path, monkeypatch, state, cfg, account, positions)
+    before = journal.read_bytes()
+    code, report = run_cli(capsys)
+    assert journal.read_bytes() == before
+    assert code == (2 if issue else 0)
+    assert report["pending_intents"] == int(case == "no_reply")
+    assert report["issues"] == sorted(([issue] if issue else []) +
+                                      (["unresolved_order_intents"] if case == "no_reply" else []))

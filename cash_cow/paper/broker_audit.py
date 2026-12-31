@@ -7,13 +7,14 @@ import argparse
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from uuid import UUID
 
 from ..evidence_json import decode_object
+from ..packet_research.clocks import provider_timestamp, timestamp
 from .client import APIError, PaperClient, TransportError
 from .runner import TERMINAL, totals, validate_config
 
@@ -161,6 +162,38 @@ def checked_orders(orders, *, allow_legacy_terms=False):
         yield order, _execution_issues(payload, broker, allow_legacy_terms=allow_legacy_terms)
 
 
+def _entry_quote_issues(order, config):
+    """Check the runner's saved submission quote independently of the broker echo."""
+    payload = order['payload']
+    if payload['side'] != 'buy':
+        return []
+    # Legacy fixtures may lack both fields. Once either is present a partial
+    # snapshot cannot establish the submission price or the clock boundary.
+    if 'created_at' not in order and 'reference_quote' not in order:
+        return []
+    try:
+        quote = order['reference_quote']
+        bid, ask = (Fraction(_execution_number(quote[k])) for k in ('bp', 'ap'))
+        if not 0 < bid <= ask:
+            return ['invalid_entry_quote']
+        instant, tail = provider_timestamp(quote['t'])
+        elapsed = timestamp(order['created_at']) - instant
+        age_ns = (elapsed // timedelta(microseconds=1)) * 1000 - tail
+        limit = Fraction(_execution_number(payload['limit_price']))
+    except (LookupError, ValueError, ArithmeticError, TypeError):
+        return ['invalid_entry_quote']
+
+    issues = []
+    if not -5_000_000_000 <= age_ns <= Fraction(str(config['max_quote_age_seconds'])) * 10**9:
+        issues.append('entry_quote_time_mismatch')
+    if 20000 * (ask - bid) > Fraction(str(config['max_spread_bps'])) * (ask + bid):
+        issues.append('entry_spread_exceeded')
+    buffer = Fraction(str(config['entry_limit_buffer_bps'])) / 10000
+    if limit * 100 != math.ceil(ask * (1 + buffer) * 100):
+        issues.append('entry_limit_quote_mismatch')
+    return issues
+
+
 def assess(state, config, account, positions, open_orders):
     """Validate snapshots without returning identifiers or raw broker fields."""
     result = {'status': 'review_required', 'issues': [], 'identity_matches': None,
@@ -200,6 +233,7 @@ def assess(state, config, account, positions, open_orders):
         net_spend = Fraction()
         for order, order_issues in checked_orders(state['orders']):
             issues.extend(order_issues)
+            issues.extend(_entry_quote_issues(order, config))
             broker = order.get('broker')
             if broker is not None:
                 filled = Fraction(_execution_number(broker['filled_qty']))
