@@ -61,6 +61,21 @@ def load_coverage(state_path: Path | None, data: dict) -> dict:
         state = decode_object(raw)
         if not isinstance(state.get('sessions'), dict):
             raise ValueError('Invalid coverage state')
+        # The runner exports every resolved close, including blocked or partial
+        # sessions. NAV continuity alone cannot detect an omitted first or
+        # last loss, or an omitted round trip back to the same account value.
+        exported = {row['session_date'] for row in rows}
+        for day, entry in state['sessions'].items():
+            if day in exported:
+                continue
+            if not isinstance(entry, dict):
+                raise ValueError('Invalid coverage session')
+            closed = entry.get('closed', False)
+            unresolved = entry.get('unresolved_at_close', False)
+            if type(closed) is not bool or type(unresolved) is not bool:
+                raise ValueError('Invalid coverage flags')
+            if closed and not unresolved:
+                raise ValueError('Resolved session missing from accounting export')
         result['state_sha256'] = hashlib.sha256(raw).hexdigest()
     for row in rows:
         status = 'unverified'
@@ -81,7 +96,7 @@ def load_coverage(state_path: Path | None, data: dict) -> dict:
             blocked = entry.get('blocked')
             if (not isinstance(closed, bool) or not isinstance(partial, bool)
                     or not isinstance(unresolved, bool) or 'blocked' not in entry
-                    or (blocked is not None and not isinstance(blocked, str))):
+                    or (blocked is not None and (not isinstance(blocked, str) or not blocked.strip()))):
                 raise ValueError('Invalid coverage flags')
             status = ('incomplete' if not closed or partial or unresolved or blocked
                       else 'no_local_block_recorded')

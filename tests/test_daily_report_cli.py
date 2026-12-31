@@ -99,3 +99,42 @@ def test_cli_rejects_private_evidence_without_disclosure(tmp_path, source, origi
     assert str(tmp_path) not in result.stderr
     assert not (tmp_path/'reports').exists()
     assert {path: path.read_text() for path in files} == files
+
+
+@pytest.mark.parametrize("change,allowed", [
+    ("leading_loss", False), ("trailing_loss", False), ("flat", False),
+    ("unresolved", True), ("unfinished", True), ("invalid_closed", False),
+    ("invalid_unresolved", False), ("blank_block", False),
+])
+def test_cli_requires_all_exportable_closes(tmp_path, change, allowed):
+    row = dict(session_date="2026-11-02", opening_nav=2000, closing_nav=2010, fees=0, external_flow=0)
+    export = tmp_path / "sessions.json"
+    export.write_text(json.dumps(dict(mode="paper", strategy_id="synthetic_cost_stress", sessions=[row])))
+    included = dict(opening_stress_nav=2000, closing_stress_nav=2010, modeled_costs=0,
+                    partial_attendance=False, closed=True, blocked=None)
+    extra = dict(included, opening_stress_nav=2010, closing_stress_nav=1900, blocked="private-gap")
+    day = "2026-11-03"
+    if change == "leading_loss":
+        day = "2026-11-01"
+        extra.update(opening_stress_nav=2050, closing_stress_nav=2000)
+    elif change == "flat":
+        extra["closing_stress_nav"] = 2010
+    elif change == "unresolved":
+        extra["unresolved_at_close"] = True
+    elif change == "unfinished":
+        extra = {"closed": False}
+    elif change == "invalid_closed":
+        extra["closed"] = 1
+    elif change == "invalid_unresolved":
+        extra["unresolved_at_close"] = "true"
+    elif change == "blank_block":
+        extra = {"closed": False}
+        included["blocked"] = ""
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"sessions": {"2026-11-02": included, day: extra}}))
+    before = (export.read_bytes(), state.read_bytes())
+    result = invoke_cli(tmp_path, "--coverage-state", str(state))
+    assert (export.read_bytes(), state.read_bytes()) == before
+    assert result.returncode == (0 if allowed else 2)
+    assert "Traceback" not in result.stderr and "private-gap" not in result.stderr + result.stdout
+    assert (tmp_path / "reports/daily/2026-11-03.md").exists() is allowed
