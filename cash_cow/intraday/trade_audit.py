@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from cash_cow.evidence_json import decode_object
 from .evidence_clock import instant
-from .input_audit import _unique_fields
 
 
 def _interval(start, end):
@@ -100,7 +100,7 @@ def audit_snapshot(manifest_path, now=None, *, seen_sources=None):
     identities = set()
     manifest_raw = read_evidence(manifest_path, identities)
     manifest_hash = hashlib.sha256(manifest_raw).hexdigest()
-    manifest = json.loads(manifest_raw, object_pairs_hook=_unique_fields)
+    manifest = decode_object(manifest_raw)
     if (manifest['endpoint'] != 'https://data.alpaca.markets/v2/stocks/trades'
             or manifest['symbol'] != 'SPY' or manifest['feed'] != 'sip'):
         raise ValueError('Unrecognized historical probe source')
@@ -131,7 +131,7 @@ def audit_snapshot(manifest_path, now=None, *, seen_sources=None):
         if digest != probe['response_sha256']:
             raise ValueError('Probe response hash mismatch')
         response_hashes[path] = digest
-        body = json.loads(response_raw, object_pairs_hook=_unique_fields)
+        body = decode_object(response_raw)
         summary = summarize_response(body, probe['start'], probe['end_exclusive'])
         results.append({'start': probe['start'], 'end_exclusive': probe['end_exclusive'],
                         'response_sha256': probe['response_sha256'], **summary})

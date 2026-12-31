@@ -16,6 +16,7 @@ import pandas as pd
 import pandas_market_calendars as mcal
 
 from cash_cow.data import ROOT, sha256
+from cash_cow.evidence_json import decode_object
 from .data import NY
 from .evidence_clock import TIMESTAMP
 
@@ -23,13 +24,6 @@ START = '2016-01-01'
 END = '2025-01-01'
 REFERENCE_START = '2006-01-01'
 REFERENCE_PROVIDER = 'Yahoo Finance via yfinance; unofficial personal research access'
-
-
-def _unique_fields(pairs):
-    record = dict(pairs)
-    if len(record) != len(pairs):
-        raise ValueError('Ambiguous input provenance')
-    return record
 
 
 def _check_manifest(manifest, timeframe=None):
@@ -227,8 +221,8 @@ def audit_cache(root=ROOT):
         content = path.read_bytes()
         manifests[str(path.relative_to(root))] = hashlib.sha256(content).hexdigest()
         try:
-            return json.loads(content, object_pairs_hook=_unique_fields)
-        except RecursionError:
+            return decode_object(content)
+        except (ValueError, RecursionError):
             raise ValueError('Invalid input provenance') from None
 
     def read_csv(path, entry, **kwargs):

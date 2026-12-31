@@ -175,12 +175,13 @@ def run_cli(root):
 
 
 @pytest.mark.parametrize('case', ['wrong_feed', 'wrong_window', 'duplicate_hash',
-                                  'duplicate_reference', 'future_minute', 'future_reference'])
+                                  'duplicate_reference', 'future_minute', 'future_reference',
+                                  'nan_pages', 'reference_overflow'])
 def test_cli_rejects_hash_matching_but_conflicting_provenance(tmp_path, case):
     minute, daily = write_cache(tmp_path)
     reference = tmp_path/'data/raw/SPY.csv'
     manifest = tmp_path/'data/manifest.json'
-    if case in ('wrong_feed', 'duplicate_hash', 'future_minute'):
+    if case in ('wrong_feed', 'duplicate_hash', 'future_minute', 'nan_pages'):
         manifest = minute.with_suffix('.manifest.json')
     elif case == 'wrong_window':
         manifest = daily.with_suffix('.manifest.json')
@@ -203,6 +204,10 @@ def test_cli_rejects_hash_matching_but_conflicting_provenance(tmp_path, case):
     raw = json.dumps(data)
     if case in ('duplicate_hash', 'duplicate_reference'):
         raw = raw.replace('"sha256":', '"sha256": "PRIVATE_MARKER", "sha256":', 1)
+    elif case == 'nan_pages':
+        raw = raw.replace('"sha256":', '"pages": NaN, "sha256":', 1)
+    elif case == 'reference_overflow':
+        raw = raw.replace('"sha256":', '"metadata": {"value": 1e999}, "sha256":', 1)
     manifest.write_text(raw)
     before = {p: sha256(p) for p in tmp_path.rglob('*') if p.is_file()}
     result = run_cli(tmp_path)

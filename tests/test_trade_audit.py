@@ -215,10 +215,14 @@ NESTED = '[' * 10000 + '{"id":1,"id":2}' + ']' * 10000
     ('response', '"t":', '"t":"PRIVATE_MARKER","t":'),
     ('response', '"trades":', '"nested":' + NESTED + ',"trades":'),
     ('response', '.000000001Z', '.0000000011Z'),
+    ('manifest', '"start":', '"latency": -Infinity, "start":'),
+    ('response', '"t":', '"i": Infinity, "t":'),
+    ('response', '"t":', '"metadata": [1e999], "t":'),
 ], ids=['feed', 'http_status', 'nested_manifest', 'start', 'end', 'observed', 'pagination',
-        'trades', 'escaped_symbol', 'timestamp', 'nested_response', 'trade_precision'])
+        'trades', 'escaped_symbol', 'timestamp', 'nested_response', 'trade_precision',
+        'nonfinite_manifest', 'nonfinite_trade', 'nested_overflow'])
 def test_cli_rejects_ambiguous_evidence_even_when_hashes_match(tmp_path, target, old, new):
-    """A second key must never hide a record, failed query or remaining page."""
+    """Reject ambiguous or invalid JSON even in fields outside the summary."""
     import subprocess
     import sys
 
