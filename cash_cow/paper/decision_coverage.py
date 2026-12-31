@@ -177,6 +177,44 @@ def first_use_timing(completions, first_events, ttl):
     }
 
 
+def feature_to_first_poll(closes, completions, first_events):
+    """Measure each stage on the same matched sample, from bar close through first use."""
+    if closes.keys() != completions.keys() or not first_events.keys() <= completions.keys():
+        raise ValueError("unmatched_feature_timing")
+    stages = {name: [] for name in ("close_to_packet", "packet_to_receipt", "receipt_to_poll")}
+    totals = []
+    for key, (packet, receipt) in completions.items():
+        closed = closes[key]
+        if not closed <= packet <= receipt:
+            raise ValueError("invalid_feature_timing")
+        if key not in first_events:
+            continue
+        first = timestamp(first_events[key]["at"])
+        if first < receipt:
+            raise ValueError("invalid_poll_timing")
+        points = (closed, packet, receipt, first)
+        for values, a, b in zip(stages.values(), points[:-1], points[1:], strict=True):
+            values.append((b - a) // timedelta(microseconds=1))
+        totals.append((first - closed) // timedelta(microseconds=1))
+
+    # Sum integer durations before computing shares. A sum of marginal
+    # medians would not measure the median delay of matched decisions.
+    total_us = sum(totals)
+    return {
+        "completed": len(completions),
+        "used": len(totals),
+        "without_poll": len(completions) - len(totals),
+        "over_30_seconds": sum(us > 30_000_000 for us in totals),
+        "over_60_seconds": sum(us > 60_000_000 for us in totals),
+        "seconds": {name: _seconds_summary([us / 1_000_000 for us in values])
+                    for name, values in {**stages, "close_to_poll": totals}.items()},
+        "stage_share": {name: sum(values) / total_us if total_us else None
+                        for name, values in stages.items()},
+        "limits": "Completed proposals with a recorded first poll only. Times include scheduling "
+                  "and data handling. No measurement of broker fills or isolated network latency.",
+    }
+
+
 def packet_quote_ages(quotes, completions, events, limit):
     """Age the saved model input, distinct from the runner's per-poll quote."""
     if type(limit) is not int or limit <= 0:
@@ -344,6 +382,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
         if event["kind"] == "ai_proposal":
             first_events.setdefault(event["decision_id"], event)
     completion_times = {}
+    feature_closes = {}
     packet_quotes = {}
     completed_by_day = {}
     for path in sorted((directory / "ai_decisions").glob("*.json")):
@@ -357,6 +396,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
             completion_times[path.stem] = (timestamp(context["as_of"]), received)
             first = first_events.get(path.stem)
             bar_close = timestamp(context["features"]["bar"]) + timedelta(minutes=1)
+            feature_closes[path.stem] = bar_close
             completed_by_day.setdefault(context["session_date"], []).append(
                 (bar_close, context["position_qty"], received, timestamp(first["at"]) if first else None)
             )
@@ -478,6 +518,7 @@ def audit(root, calendar_path, now=None, *, watchlist=False):
         "repeated_polls_outside_regular_sessions": outside_repeated,
         "feature_slots": {**slot_totals, "longest_empty_run": longest},
         "first_use_timing": timing,
+        "feature_to_first_poll": feature_to_first_poll(feature_closes, completion_times, first_events),
         "proposal_lifetime": lifetime,
         "packet_quote_age": packet_quote_ages(packet_quotes, completion_times, events, cfg["max_quote_age_seconds"]),
         "decision_manifest_sha256": decisions["manifest_sha256"],

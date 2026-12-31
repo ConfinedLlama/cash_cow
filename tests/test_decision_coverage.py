@@ -349,3 +349,59 @@ def test_cli_original_quote_ages_across_repeated_polls(tmp_path, clock, expired)
     assert stages["all_polls"]["over_limit"] == 1 + 2 * expired
     assert stages["all_polls"]["count"] == 3 and stages["last_poll"]["count"] == 1
     assert report["decisions_crossing_after_first_poll"] == 1 - expired
+
+
+def test_cli_first_use_includes_wait_between_bar_close_and_packet(tmp_path):
+    fixture(tmp_path)
+    path = tmp_path / "data/telemetry/paper_ai_v1/events.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events[0]["at"] = "2026-11-05T15:59:08.250000Z"
+    path.write_text("\n".join(map(json.dumps, events)))
+    before = path.read_bytes()
+    result = cli(tmp_path)
+    assert result.returncode == 0 and path.read_bytes() == before
+    assert "private-" not in result.stdout
+    timing = json.loads(result.stdout)["feature_to_first_poll"]
+    assert timing["completed"] == timing["used"] == 1
+    assert timing["without_poll"] == 0
+    assert timing["over_30_seconds"] == timing["over_60_seconds"] == 1
+    phases = {"close_to_packet": 240, "packet_to_receipt": 4, "receipt_to_poll": 4.25}
+    assert timing["stage_share"] == pytest.approx({k: v / 248.25 for k, v in phases.items()})
+    for name, value in {**phases, "close_to_poll": 248.25}.items():
+        assert timing["seconds"][name] == dict(count=1, min=value, median=value, p95=value, max=value)
+
+
+def test_feature_delay_thresholds_and_mixed_denominators():
+    from cash_cow.paper.decision_coverage import feature_to_first_poll
+
+    start = timestamp("2026-11-05T15:55:00Z")
+    closes = dict.fromkeys(range(5), start)
+    completions = {k: (start, start + timedelta(seconds=1)) for k in closes}
+    completions[4] = (start, start + timedelta(seconds=100))  # Never polled.
+    polls = {i: {"at": (start + timedelta(microseconds=us)).isoformat()}
+             for i, us in enumerate([30_000_000, 30_000_001, 60_000_000, 60_000_001])}
+    timing = feature_to_first_poll(closes, completions, polls)
+    assert (timing["used"], timing["without_poll"]) == (4, 1)
+    assert (timing["over_30_seconds"], timing["over_60_seconds"]) == (3, 1)
+    assert timing["seconds"]["close_to_poll"]["median"] == pytest.approx(45.0000005)
+    assert timing["seconds"]["packet_to_receipt"]["max"] == 1
+    assert timing["stage_share"]["packet_to_receipt"] == pytest.approx(4 / 180.000002)
+    assert sum(timing["stage_share"].values()) == pytest.approx(1)
+    unused = feature_to_first_poll(closes, completions, {})
+    assert unused["without_poll"] == 5 and unused["seconds"]["close_to_poll"]["median"] is None
+    assert set(unused["stage_share"].values()) == {None}
+
+
+def test_feature_delay_rejects_crossed_clocks_and_preserves_zero_time():
+    from cash_cow.paper.decision_coverage import feature_to_first_poll
+
+    at = timestamp("2026-11-05T15:55:00Z")
+    later = at + timedelta(microseconds=1)
+    poll = {1: {"at": at.isoformat()}}
+    zero = feature_to_first_poll({1: at}, {1: (at, at)}, poll)
+    assert set(zero["stage_share"].values()) == {None}
+    assert zero["seconds"]["close_to_poll"]["min"] == 0
+    for closes, completion in [({}, (at, at)), ({1: later}, (at, at)),
+                               ({1: at}, (later, at)), ({1: at}, (at, later))]:
+        with pytest.raises(ValueError):
+            feature_to_first_poll(closes, {1: completion}, poll)
