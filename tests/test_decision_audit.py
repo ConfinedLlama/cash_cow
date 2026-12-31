@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +55,8 @@ def test_distinct_decisions_not_poll_counts_and_no_mutation(tmp_path):
     before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
     result = audit(tmp_path, CONFIG, NOW)
     assert result['errors'] == {}
+    expected = {str(path.relative_to(tmp_path)): hashlib.sha256(raw).hexdigest() for path, raw in before.items()}
+    assert result['manifest_sha256'] == hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
     assert result['completed_actions'] == {'HOLD': 1}
     assert result['proposal_events'] == 3
     assert result['unique_decisions_referenced'] == 1
@@ -593,3 +596,111 @@ def test_cli_flags_conflicting_outcomes_without_dropping_attempts(tmp_path, stat
     assert report['completed_actions'] == ({'HOLD': 1} if status == 'completed' else {})
     assert report['proposal_events'] == (3 if status == 'completed' else 0)
     assert before == {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('source', [
+    'trial', 'ai_decisions', 'record', 'events.jsonl', 'ai_subscription_usage.json',
+    'config', 'configs', 'data', 'telemetry',
+])
+def test_cli_rejects_symlinks_even_when_contents_are_valid(tmp_path, source):
+    directory, slot = cli_fixture(tmp_path)
+    path = {
+        'trial': directory,
+        'configs': tmp_path/'configs',
+        'data': tmp_path/'data',
+        'telemetry': tmp_path/'data/telemetry',
+        'record': directory/'ai_decisions'/f'{slot}.json',
+        'config': tmp_path/'configs/paper_ai_v1.json',
+    }.get(source, directory/source)
+    target = path.rename(tmp_path/'private-target')
+    path.symlink_to(target, target_is_directory=target.is_dir())
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    assert json.loads(result.stdout)['status'] == 'review_required'
+    assert 'private-' not in result.stdout and slot not in result.stdout
+    assert path.is_symlink() and target.exists()
+
+
+def test_cli_rejects_fifo_without_waiting_for_writer(tmp_path):
+    directory, slot = cli_fixture(tmp_path)
+    path = directory/'events.jsonl'
+    path.unlink()
+    os.mkfifo(path)
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    assert json.loads(result.stdout)['errors'] == {'unreadable_events': 1}
+    assert 'private-' not in result.stdout and slot not in result.stdout
+
+
+@pytest.mark.parametrize('fail_on', [1, 2])
+def test_unreadable_listing_cannot_certify_an_empty_archive(tmp_path, monkeypatch, fail_on):
+    folder = tmp_path/'ai_decisions'
+    folder.mkdir()
+    write(tmp_path/'ai_subscription_usage.json', {})
+    (tmp_path/'events.jsonl').write_text('')
+    assert audit(tmp_path, CONFIG, NOW)['errors'] == {}
+    original = Path.iterdir
+    calls = 0
+
+    def fail_listing(path):
+        nonlocal calls
+        if path == folder:
+            calls += 1
+            if calls == fail_on:
+                raise PermissionError('private-path')
+        return original(path)
+
+    monkeypatch.setattr(Path, 'iterdir', fail_listing)
+    result = audit(tmp_path, CONFIG, NOW)
+    assert result['status'] == 'review_required'
+    assert 'private-' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('change', ['added', 'removed', 'record', 'events.jsonl', 'ai_subscription_usage.json'])
+def test_post_read_changes_require_review_even_with_consistent_original_counts(tmp_path, monkeypatch, change):
+    from cash_cow.paper import decision_audit
+
+    slot, _ = fixture(tmp_path)
+    record = tmp_path/'ai_decisions'/f'{slot}.json'
+    original = decision_audit.decode
+    changed = False
+
+    def edit_during_journal(raw):
+        nonlocal changed
+        value = original(raw)
+        if not changed and value.get('kind') == 'ai_proposal':
+            changed = True
+            if change == 'added':
+                write(record.parent/'private-added.json', {})
+            elif change == 'removed':
+                record.unlink()
+            else:
+                path = record if change == 'record' else tmp_path/change
+                # Even a same-length change that leaves valid JSON must be detected.
+                data = path.read_bytes()
+                assert b': ' in data
+                path.write_bytes(data.replace(b': ', b':\t', 1))
+        return value
+
+    monkeypatch.setattr(decision_audit, 'decode', edit_during_journal)
+    report = audit(tmp_path, CONFIG, NOW)
+    assert changed and report['unique_records'] == 1 and report['proposal_events'] == 3
+    assert report['errors'] == {'changed_decision_evidence': 1}
+    assert 'private-' not in json.dumps(report) and slot not in json.dumps(report)
+
+
+def test_cli_rechecks_configuration_after_decision_processing(tmp_path, monkeypatch):
+    cli_fixture(tmp_path)
+    inject = """
+original = audit.audit
+def change_config(*args, **kwargs):
+    result = original(*args, **kwargs)
+    path = root/'configs/paper_ai_v1.json'
+    path.write_bytes(path.read_bytes() + b' ')
+    return result
+audit.audit = change_config
+"""
+    monkeypatch.setattr(sys.modules[__name__], 'CLI', CLI.replace('audit.main()', inject + 'audit.main()'))
+    result = run_cli(tmp_path)
+    assert result.returncode == 2 and result.stderr == ''
+    assert json.loads(result.stdout)['errors'] == {'invalid_decision_config': 1}

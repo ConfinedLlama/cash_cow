@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+import os
+import stat
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -117,6 +119,30 @@ def check_packet_news(items, observed, errors):
         errors['invalid_packet_news_selection'] += 1
 
 
+def _regular_bytes(path):
+    """Reject linked or special inputs, including a FIFO with no writer."""
+    if path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError('invalid_source')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('invalid_source')
+        raw = stream.read()
+    if len(raw) != info.st_size or not os.path.samestat(info, path.lstat()):
+        raise OSError('changed_source')
+    return raw
+
+
+def _decision_paths(directory):
+    folder = directory / 'ai_decisions'
+    if directory.is_symlink() or folder.is_symlink():
+        raise OSError('linked_archive')
+    # Unlike glob, iterdir propagates listing errors instead of silently
+    # treating an inaccessible archive as a successful empty inventory.
+    return sorted(path for path in folder.iterdir() if path.name.endswith('.json'))
+
+
 def audit(directory, config, now=None):
     directory = Path(directory)
     now = now or datetime.now(timezone.utc)
@@ -124,8 +150,16 @@ def audit(directory, config, now=None):
         raise ValueError("Audit time must include timezone")
     errors, manifest = Counter(), {}
 
+    paths = None
+    try:
+        paths = _decision_paths(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        errors['missing_decision_directory'] += 1
+    except OSError:
+        errors['unreadable_decision_directory'] += 1
+
     def read(path):
-        raw = path.read_bytes()
+        raw = _regular_bytes(path)
         manifest[str(path.relative_to(directory))] = hashlib.sha256(raw).hexdigest()
         return raw
 
@@ -141,10 +175,7 @@ def audit(directory, config, now=None):
     attempted = set()
     latencies, quote_ages = [], []
     news_packets = cited_packets = 0
-    folder = directory / 'ai_decisions'
-    if not folder.is_dir():
-        errors['missing_decision_directory'] += 1
-    for path in sorted(folder.glob('*.json')):
+    for path in paths or ():
         try:
             record = decode(read(path))
             context = record['context']
@@ -301,6 +332,18 @@ def audit(directory, config, now=None):
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
             errors['invalid_event'] += 1
 
+    # Keep the original counts and relative-path manifest for diagnostics.
+    # Recheck every consumed file and the inventory before certifying them.
+    if paths is not None:
+        try:
+            for name, digest in manifest.items():
+                if hashlib.sha256(_regular_bytes(directory / name)).hexdigest() != digest:
+                    raise OSError('changed_source')
+            if paths != _decision_paths(directory):
+                raise OSError('changed_inventory')
+        except OSError:
+            errors['changed_decision_evidence'] += 1
+
     return {
         'as_of': now.isoformat(), 'status': 'review_required' if errors else 'integrity_checks_passed',
         'unique_records': len(records), 'decision_statuses': dict(counts), 'completed_actions': dict(actions),
@@ -322,20 +365,36 @@ def audit(directory, config, now=None):
     }
 
 
+def _checkout_report(root, version):
+    config_path = root / 'configs' / (version + '.json')
+    invalid_config = {'status': 'review_required', 'errors': {'invalid_decision_config': 1}}
+    try:
+        config_raw = _regular_bytes(config_path)
+        config = decode(config_raw)
+        if (not isinstance(config, dict) or config.get('version') != version
+                or not isinstance(config.get('ai'), dict)):
+            return invalid_config
+    except (OSError, ValueError, RecursionError):
+        return invalid_config
+
+    telemetry = root / 'data/telemetry'
+    parents = (telemetry.parent, telemetry)
+    if any(path.is_symlink() for path in parents):
+        return {'status': 'review_required', 'errors': {'unreadable_decision_directory': 1}}
+    result = audit(telemetry / version, config)
+    if any(path.is_symlink() for path in parents):
+        return {'status': 'review_required', 'errors': {'changed_decision_evidence': 1}}
+    try:
+        return result if _regular_bytes(config_path) == config_raw else invalid_config
+    except OSError:
+        return invalid_config
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', choices=('paper_ai_v1',), default='paper_ai_v1')
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[2]
-    try:
-        config = decode((root / 'configs' / (args.config+'.json')).read_bytes())
-        if (not isinstance(config, dict) or config.get('version') != args.config
-                or not isinstance(config.get('ai'), dict)):
-            raise ValueError()
-    except (OSError, ValueError, RecursionError):
-        result = {'status': 'review_required', 'errors': {'invalid_decision_config': 1}}
-    else:
-        result = audit(root / 'data/telemetry' / args.config, config)
+    result = _checkout_report(Path(__file__).resolve().parents[2], args.config)
     print(json.dumps(result, indent=2))
     raise SystemExit(2 if result['errors'] else 0)
 
